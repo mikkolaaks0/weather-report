@@ -629,7 +629,7 @@ def _saved_place(value: object) -> dict | None:
     except WeatherServiceError:
         return None
     place = {"name": name, "latitude": latitude, "longitude": longitude}
-    for key in ("admin1", "country"):
+    for key in ("admin1", "admin2", "admin3", "country"):
         text = _normalize_city_query(value.get(key))
         if text and len(text) <= MAX_CITY_QUERY_LENGTH:
             place[key] = text
@@ -1152,8 +1152,11 @@ def max_precipitation_probability_next_hours(
 def format_city(place: object) -> str:
     place_data = _as_dict(place)
     city = _clean_text(place_data.get("name")) or "-"
-    region = _clean_text(place_data.get("admin1")) or _clean_text(place_data.get("country"))
-    return f"{city}, {region}" if region else city
+    for key in ("admin1", "country"):
+        region = _clean_text(place_data.get(key))
+        if region and region.casefold() != city.casefold():
+            return f"{city}, {region}"
+    return city
 
 
 def _get_windows_user_shell_folder(value_name: str) -> Path | None:
@@ -1602,10 +1605,17 @@ def check_github_update_status(running_commit: str | None = None) -> dict:
 
     try:
         ancestor = _run_git_command(["merge-base", "--is-ancestor", local_sha, remote_sha])
+        if ancestor.returncode == 0:
+            return {"state": "available", "local": local_sha, "remote": remote_sha}
+        if ancestor.returncode == 1:
+            ancestor = _run_git_command(["merge-base", "--is-ancestor", remote_sha, local_sha])
+            if ancestor.returncode == 0:
+                return {
+                    "state": "ahead",
+                    "message": f"Paikallinen versio {local_sha[:7]} sisältää GitHubin version ja uudempia committeja.",
+                }
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("Git-versioiden vertailu aikakatkaistiin.") from error
-    if ancestor.returncode == 0:
-        return {"state": "available", "local": local_sha, "remote": remote_sha}
     if ancestor.returncode == 1:
         return {
             "state": "diverged",
@@ -1629,12 +1639,16 @@ def _require_clean_update_branch() -> None:
         raise RuntimeError("Paikallisia muutoksia on auki, päivitystä ei tehdä automaattisesti.")
 
 
-def apply_github_update() -> None:
+def apply_github_update(expected_revisions: tuple[str, str] | None = None) -> None:
     _require_clean_update_branch()
     _fetch_update_branch(timeout=120)
     remote_sha = _git_output(["rev-parse", UPDATE_REMOTE_REF])
     # A user may have switched branches or started editing during the fetch.
     _require_clean_update_branch()
+    if expected_revisions is not None:
+        local_sha = _git_output(["rev-parse", "HEAD"])
+        if (local_sha, remote_sha) != expected_revisions:
+            raise RuntimeError("Paikallinen tai GitHubin versio vaihtui tarkistuksen jälkeen. Tarkista päivitys uudelleen.")
     # Git normally overwrites ignored filenames that become tracked upstream.
     _git_output(["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", remote_sha], timeout=120)
 
@@ -1665,7 +1679,9 @@ class WeatherWidget(tk.Tk):
         register_app_fonts()
         super().__init__()
         self._running_commit = source_version.commit if source_version else None
-        self._footer_text = f"{FOOTER_CREDITS} • Lähde: {source_version}" if source_version else FOOTER_TEXT
+        self._footer_text = FOOTER_TEXT if IS_FROZEN else (
+            f"{FOOTER_CREDITS} • Lähde: {source_version or 'versio tuntematon'}"
+        )
         # Tk scales point-sized fonts automatically; our canvas and image sizes
         # use logical pixels at 96 DPI and must follow the same display scale.
         self.ui_scale = max(1.0, round(float(self.tk.call("tk", "scaling")) / (96 / 72), 2))
@@ -2050,15 +2066,16 @@ class WeatherWidget(tk.Tk):
         state = status.get("state")
 
         if state == "available":
+            remote_sha = status["remote"]
             should_update = messagebox.askyesno(
                 APP_NAME,
-                "GitHubissa on uudempi versio. "
+                f"GitHubissa on uudempi versio ({remote_sha[:7]}). "
                 "Päivitetäänkö sovellus nyt ja käynnistetäänkö se uudelleen?",
             )
             if self._is_destroying:
                 return
             if should_update:
-                self._apply_app_update()
+                self._apply_app_update((status["local"], remote_sha))
             else:
                 self.status_var.set("Sovelluspäivitys ohitettiin.")
                 self.update_check_in_progress = False
@@ -2089,14 +2106,14 @@ class WeatherWidget(tk.Tk):
                 messagebox.showinfo(APP_NAME, message)
         self.update_check_in_progress = False
 
-    def _apply_app_update(self) -> None:
+    def _apply_app_update(self, revisions: tuple[str, str]) -> None:
         self.update_check_in_progress = True
         self.status_var.set("Päivitetään sovellusta GitHubista...")
 
         def worker() -> None:
             error_text = None
             try:
-                apply_github_update()
+                apply_github_update(revisions)
             except Exception as error:  # noqa: BLE001
                 error_text = str(error)
             self._call_on_ui_thread(lambda error_text=error_text: self._finish_app_update(error_text))

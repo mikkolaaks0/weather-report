@@ -105,6 +105,17 @@ try {
             }
 
             Assert-SafeInstallDirectory (Split-Path -Parent $target)
+            $relativeBase = (New-Item -ItemType Directory -Path (Join-Path $testDir "$scriptName [relative]")).FullName
+            Push-Location -LiteralPath $relativeBase
+            try {
+                $expectedTarget = Join-Path $relativeBase 'WeatherReport'
+                Assert-True ((Normalize-PathForSafety '.\WeatherReport') -eq $expectedTarget) "$scriptName resolved a relative directory under the wrong parent"
+                Assert-SafeInstallDirectory '.\WeatherReport'
+                $rejected = $false
+                try { Assert-SafeInstallDirectory 'HKCU:\Software\WeatherReport' } catch { $rejected = $true }
+                Assert-True $rejected "$scriptName accepted a non-filesystem destination"
+            }
+            finally { Pop-Location }
             foreach ($unsafePath in @([System.IO.Path]::GetPathRoot($testDir), $env:USERPROFILE, $testDir)) {
                 $rejected = $false
                 try { Assert-SafeInstallDirectory $unsafePath } catch { $rejected = $true }
@@ -196,6 +207,41 @@ try {
         Remove-InstalledShortcut -Path $shortcutPath -ExecutablePath $target
         Assert-True (-not (Test-Path -LiteralPath $shortcutPath)) 'Owned shortcut was not removed'
         Remove-InstalledShortcut -Path $shortcutPath -ExecutablePath $target
+    }
+
+    & {
+        . (Get-ScriptFunctions 'uninstall.ps1')
+        $settings = Join-Path $testDir 'settings profile\weather-report'
+        $backup = Join-Path $settings 'backup'
+        $null = [System.IO.Directory]::CreateDirectory($backup)
+        $userFile = Join-Path $settings 'my-notes.txt'
+        $savedBackup = Join-Path $backup 'weather_settings.json'
+        [System.IO.File]::WriteAllText($userFile, 'personal notes')
+        [System.IO.File]::WriteAllText($savedBackup, 'saved backup')
+        $ownedFiles = @('weather_settings.json', 'weather-report.log', 'weather-report.log.1', '.weather_settings.json.123.tmp')
+        foreach ($name in $ownedFiles) {
+            [System.IO.File]::WriteAllText((Join-Path $settings $name), 'app data')
+        }
+        Remove-WeatherSettings $settings
+        foreach ($name in $ownedFiles) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $settings $name))) "Uninstaller retained $name"
+        }
+        Assert-True ([System.IO.File]::ReadAllText($userFile) -eq 'personal notes') 'Uninstaller removed an unrelated settings-folder file'
+        Assert-True ([System.IO.File]::ReadAllText($savedBackup) -eq 'saved backup') 'Uninstaller removed a user backup'
+
+        $link = Join-Path $testDir 'linked-settings'
+        $null = New-Item -ItemType Junction -Path $link -Target $backup
+        try {
+            Remove-WeatherSettings $link 3>$null
+            Assert-True ([System.IO.File]::ReadAllText($savedBackup) -eq 'saved backup') 'Settings removal followed a junction'
+        }
+        finally { [System.IO.Directory]::Delete($link) }
+        $ownedFolder = Join-Path $testDir 'only-app-settings'
+        $null = [System.IO.Directory]::CreateDirectory($ownedFolder)
+        [System.IO.File]::WriteAllText((Join-Path $ownedFolder 'weather_settings.json'), 'preferences')
+        Remove-WeatherSettings $ownedFolder
+        Assert-True (-not (Test-Path -LiteralPath $ownedFolder)) 'An empty app settings directory was left behind'
+        Remove-WeatherSettings $ownedFolder
     }
 
     & {

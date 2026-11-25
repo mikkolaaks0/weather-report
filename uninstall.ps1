@@ -16,7 +16,15 @@ function Normalize-PathForSafety {
         return $null
     }
 
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    # Relative install paths follow the caller's PowerShell location, which can
+    # differ from the process working directory after Set-Location.
+    $provider = $null
+    $drive = $null
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') {
+        throw "Expected a filesystem path: $Path"
+    }
+    $fullPath = [System.IO.Path]::GetFullPath($fullPath)
     if ($fullPath.Length -gt 3) {
         return $fullPath.TrimEnd('\')
     }
@@ -121,6 +129,28 @@ function Remove-InstalledShortcut {
     }
 }
 
+function Remove-WeatherSettings {
+    param([string]$Directory)
+
+    if (-not $Directory -or -not (Test-Path -LiteralPath $Directory)) {
+        return
+    }
+    $folder = Get-Item -LiteralPath $Directory -Force
+    if (-not $folder.PSIsContainer -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Write-Warning "The settings path is not a regular directory. Preserving $Directory"
+        return
+    }
+    foreach ($file in (Get-ChildItem -LiteralPath $folder.FullName -File -Force)) {
+        if ($file.Name -in @('weather_settings.json', 'weather-report.log', 'weather-report.log.1') -or
+            $file.Name -match '^\.weather_settings\.json\.\d+\.tmp$') {
+            Remove-Item -LiteralPath $file.FullName -Force
+        }
+    }
+    if (-not (Get-ChildItem -LiteralPath $folder.FullName -Force | Select-Object -First 1)) {
+        [System.IO.Directory]::Delete($folder.FullName)
+    }
+}
+
 $appName = 'Weather Report'
 $settingsRoot = if ($env:APPDATA) { $env:APPDATA } else { $env:LOCALAPPDATA }
 $settingDir = if ($settingsRoot) { Join-Path $settingsRoot 'weather-report' } else { $null }
@@ -149,8 +179,8 @@ foreach ($shortcutPath in $shortcutPaths) {
     Remove-InstalledShortcut -Path $shortcutPath -ExecutablePath $exePath
 }
 
-if ($RemoveSettings -and $settingDir -and (Test-Path -LiteralPath $settingDir)) {
-    Remove-Item -LiteralPath $settingDir -Recurse -Force
+if ($RemoveSettings) {
+    Remove-WeatherSettings -Directory $settingDir
 }
 
 Write-Host "$appName uninstalled successfully."

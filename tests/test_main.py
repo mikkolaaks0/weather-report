@@ -1324,12 +1324,12 @@ class UpdateLifecycleTests(unittest.TestCase):
             patch.object(main, "apply_github_update") as apply_update,
             patch.object(main, "restart_application", return_value=process),
         ):
-            widget._handle_update_check_result({"state": "available"}, True)
+            widget._handle_update_check_result({"state": "available", "local": "old", "remote": "new"}, True)
             self.assertTrue(widget.update_check_in_progress)
             widget.check_for_app_update(manual=True)
             widget._start_background_worker.assert_called_once()
             widget._start_background_worker.call_args.args[0]()
-            apply_update.assert_called_once()
+            apply_update.assert_called_once_with(("old", "new"))
             self.assertTrue(widget.update_check_in_progress)
             widget.destroy.assert_not_called()
             widget.after.call_args.args[1]()
@@ -1339,7 +1339,7 @@ class UpdateLifecycleTests(unittest.TestCase):
         for state in ("available", "restart_available"):
             with self.subTest(state=state), patch.object(main.messagebox, "askyesno", return_value=False):
                 self.widget.update_check_in_progress = True
-                self.widget._handle_update_check_result({"state": state}, True)
+                self.widget._handle_update_check_result({"state": state, "local": "old", "remote": "new"}, True)
                 self.assertFalse(self.widget.update_check_in_progress)
         self.widget._start_background_worker.assert_not_called()
 
@@ -1760,13 +1760,13 @@ class WeatherResultTests(unittest.TestCase):
 class ThreadDispatchTests(unittest.TestCase):
     def test_worker_start_failure_releases_guards_and_allows_retry(self) -> None:
         cases = (
-            ("refresh_weather", "fetch_in_progress"),
-            ("_toggle_startup_from_tray", "startup_change_in_progress"),
-            ("_create_desktop_shortcut_from_tray", "desktop_shortcut_in_progress"),
-            ("check_for_app_update", "update_check_in_progress"),
-            ("_apply_app_update", "update_check_in_progress"),
+            ("refresh_weather", "fetch_in_progress", ()),
+            ("_toggle_startup_from_tray", "startup_change_in_progress", ()),
+            ("_create_desktop_shortcut_from_tray", "desktop_shortcut_in_progress", ()),
+            ("check_for_app_update", "update_check_in_progress", (True,)),
+            ("_apply_app_update", "update_check_in_progress", (("old", "new"),)),
         )
-        for action, guard in cases:
+        for action, guard, args in cases:
             with self.subTest(action=action):
                 widget = WeatherResultTests.make_result_widget()
                 setattr(widget, guard, False)
@@ -1782,12 +1782,12 @@ class ThreadDispatchTests(unittest.TestCase):
                 ):
                     thread.return_value.start.side_effect = RuntimeError("cannot start new thread")
                     run = getattr(widget, action)
-                    run(manual=True) if action == "check_for_app_update" else run()
+                    run(*args)
                     self.assertFalse(getattr(widget, guard))
                     show_error.assert_called_once()
                     widget.destroy.assert_not_called()
                     thread.return_value.start.side_effect = None
-                    run(manual=True) if action == "check_for_app_update" else run()
+                    run(*args)
                     self.assertTrue(getattr(widget, guard))
                     self.assertEqual(thread.return_value.start.call_count, 2)
 

@@ -70,6 +70,7 @@ be a regular directory, not a file, symbolic link, or junction; the uninstaller
 applies the same check. A nonempty target must contain the expected files of a
 packaged Weather Report installation. On updates, an existing startup shortcut
 is preserved and rewritten to the current executable path.
+Both scripts resolve a relative `-InstallDir` from the current PowerShell location.
 Downloads have time limits, and the installer stops only the executable inside
 the installation being replaced. An app that exits during that stop is treated
 as already stopped; real termination failures still abort the operation.
@@ -103,7 +104,8 @@ Add `-RemoveSettings` when running a downloaded `uninstall.ps1` file if you also
 want to remove saved settings.
 The uninstaller leaves processes and shortcuts belonging to other installations
 alone. Settings are shared by the user's installations, so `-RemoveSettings`
-also resets their saved preferences.
+also resets their saved preferences. It removes the app's settings and logs while
+preserving other files and backups in the settings folder.
 
 ## Run From Source
 
@@ -115,6 +117,8 @@ and removes keyboard focus from the city field. Escape dismisses suggestions;
 another Escape hides the popup. If suggestions are unavailable, confirmation
 falls back to the regular name search. Selected coordinates are remembered across
 refreshes and restarts, so same-named cities do not silently change location.
+When two suggestions have the same name and region, their labels add a municipality,
+district, or coordinates to help you choose the right one.
 Up to 32 successful suggestion queries are cached in memory for five minutes
 from their response, reducing repeated requests while editing. Empty or failed
 lookups are not cached, and the cache is not written to disk. Moving the dropdown
@@ -261,8 +265,9 @@ Without `-Version`, the build uses its version; an explicit version must match.
 The same version is embedded in the executable's Windows FileVersion and
 ProductVersion fields and passed to Inno Setup. Build the installer through
 `build_release.ps1`, which supplies the required Inno Setup version definition.
-Packaged apps show the release date in the popup footer. When started from a
-Git checkout, the popup shows the date and short commit ID read at startup.
+Packaged apps show the release date in the popup footer. A source run shows
+the date and short commit ID read at startup, or `Lähde: versio tuntematon`
+when the Git revision is unavailable.
 
 ## Test
 
@@ -450,8 +455,10 @@ changes are present. Installing an update requires a clean checkout, including
 untracked files even when Git's status configuration normally hides them.
 The check explicitly refreshes the `origin/main` tracking reference even when
 the checkout uses a custom fetch mapping or has a local branch with the same
-name. Before applying an update, the app checks the branch and working tree
-again after fetching. It stops if the new version would overwrite an ignored
+name. The confirmation dialog identifies the offered commit. Before applying it,
+the app rechecks the branch, working tree and both revisions after fetching.
+A changed revision requires a fresh check. A local branch ahead of GitHub is
+reported separately from diverged histories. The update stops if it would overwrite an ignored
 local file or if the histories have diverged.
 That local restart check works without an internet connection and compares file
 content hashes, so timestamp-only changes do not request a

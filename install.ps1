@@ -40,7 +40,15 @@ function Normalize-PathForSafety {
         return $null
     }
 
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    # Relative install paths follow the caller's PowerShell location, which can
+    # differ from the process working directory after Set-Location.
+    $provider = $null
+    $drive = $null
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') {
+        throw "Expected a filesystem path: $Path"
+    }
+    $fullPath = [System.IO.Path]::GetFullPath($fullPath)
     if ($fullPath.Length -gt 3) {
         return $fullPath.TrimEnd('\')
     }

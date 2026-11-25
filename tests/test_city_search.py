@@ -32,6 +32,30 @@ class TextFittingTests(unittest.TestCase):
 
 
 class LocationSearchTests(unittest.TestCase):
+    def test_same_name_region_and_country_are_shown_only_once_on_weather_card(self):
+        for result, expected in (
+            ({"name": "Berliini", "admin1": "Berliini", "country": "Saksa"}, "Berliini, Saksa"),
+            ({"name": "Luxemburg", "country": "Luxemburg"}, "Luxemburg"),
+        ):
+            with self.subTest(place=result):
+                self.assertEqual(main.format_city(result), expected)
+
+    def test_local_districts_survive_search_and_settings_round_trip(self):
+        results = [
+            {**place("Kirkonkylä", 62.79, 23.64), "admin1": "Etelä-Pohjanmaa",
+             "admin2": "Järviseutu", "admin3": " Lappajärvi "},
+            {**place("Kirkonkylä", 63.0, 23.0), "admin1": "Etelä-Pohjanmaa",
+             "admin2": "Seinäjoki", "admin3": "Lapua"},
+        ]
+        with patch.object(main, "_get_json", return_value={"results": results}):
+            places = main.search_cities("Kirkonkylä")
+        self.assertEqual([(p["admin2"], p["admin3"]) for p in places],
+                         [("Järviseutu", "Lappajärvi"), ("Seinäjoki", "Lapua")])
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(main, "SETTINGS_PATH", Path(directory) / "settings.json"):
+                self.assertTrue(main.save_settings({"city": "Kirkonkylä", "place": places[0]}))
+                self.assertEqual(main.load_settings()["place"], places[0])
+
     def test_validated_results_are_deduplicated_without_reordering_relevance(self):
         helsinki = place()
         results = [place("Helsingborg"), None, {"name": "Broken"}, place("Hel\ud800sinki"), helsinki, helsinki]
@@ -336,6 +360,31 @@ class AutocompleteTests(unittest.TestCase):
         self.control.confirm()
         self.submit.assert_called_once_with("Helsinki", place())
 
+    def test_same_named_locations_show_the_municipality_and_submit_the_selected_place(self):
+        lapua = dict(place("Kirkonkylä", 63.15, 23.01), admin1="Etelä-Pohjanmaa", admin3="Lapua")
+        lappajarvi = dict(lapua, admin3="Lappajärvi", latitude=63.22, longitude=23.63)
+        other = dict(lapua, name="Lapuan keskusta", latitude=62.97)
+        self.search.return_value = [lappajarvi, lapua, other]
+        with patch.object(self.canvas, "winfo_width", return_value=400):
+            self.results_for("Kirkon")
+            first, second, third = self.control.listbox.get(0, "end")
+        self.assertTrue(first.startswith("Kirkonkylä, Lappajärvi"))
+        self.assertTrue(second.startswith("Kirkonkylä, Lapua"))
+        self.assertEqual(third, "Lapuan keskusta, Etelä-Pohjanmaa, Suomi")
+        self.control._move(1)
+        self.control.confirm()
+        self.submit.assert_called_once_with("Kirkonkylä", lapua)
+
+    def test_namesakes_use_county_then_coordinates_if_municipalities_match(self):
+        first = dict(place("Kallio"), admin2="Länsi", admin3="Yhteinen")
+        second = dict(first, latitude=61.75)
+        third = dict(first, admin2="Itä", latitude=62.0)
+        labels = CitySearch._labels([first, second, third])
+        self.assertEqual(len(set(labels)), 3)
+        self.assertTrue(labels[0].startswith("Kallio, 60.17°, 24.94°"))
+        self.assertTrue(labels[1].startswith("Kallio, 61.75°, 24.94°"))
+        self.assertTrue(labels[2].startswith("Kallio, Itä, Yhteinen"))
+
     def test_font_changes_invalidate_fitted_label_cache(self):
         with patch.object(self.canvas, "winfo_width", return_value=400):
             self.results_for()
@@ -510,6 +559,51 @@ class AutocompleteTests(unittest.TestCase):
         self.control.confirm()
         self.submit.assert_called_once_with("Helsinki", place())
         self.search.assert_not_called()
+
+    def test_browsing_then_dismissing_preserves_the_confirmed_namesake(self):
+        first = place("Richmond", 37.54, -77.44)
+        saved = place("Richmond", 49.17, -123.14)
+        self.search.return_value = [first, saved]
+        self.control.set_text("Richmond", saved)
+        self.control._move(1)
+        self.control._request()
+        self.finish_request()
+        self.assertEqual(self.control.handle_escape(), "break")
+        self.control.confirm()
+        self.submit.assert_called_once_with("Richmond", saved)
+
+        # Opening the list again and explicitly choosing a row does change location.
+        self.control._move(1)
+        self.control._request()
+        self.control.confirm()
+        self.submit.assert_called_with("Richmond", first)
+
+    def test_pending_confirmation_does_not_blur_an_entry_the_user_refocused(self):
+        self.variable.set("Hel")
+        with (
+            patch.object(self.control, "focus_get", return_value=self.entry),
+            patch.object(self.canvas, "focus_set") as focus,
+            patch.object(self.entry, "selection_clear") as clear,
+        ):
+            self.control.confirm()
+            self.finish_request()
+        focus.assert_called_once()
+        clear.assert_called_once()
+        self.submit.assert_called_once_with("Helsinki", place())
+
+    def test_reopening_after_escape_while_request_is_pending_restores_suggestions(self):
+        self.variable.set("Hel")
+        self.control._request()
+        self.control.handle_escape()
+        self.control._move(1)
+        self.assertIsNotNone(self.control.debounce_job)
+        self.control._request()
+        self.assertEqual(len(self.workers), 1)
+        self.finish_request()  # The dismissed request has a stale generation.
+        self.assertEqual(self.control.rows, [])
+        self.finish_request()
+        self.assertEqual(self.control.rows, [place(), place("Helsingborg")])
+        self.submit.assert_not_called()
 
     def test_dismissed_dropdown_does_not_reappear_during_layout(self):
         self.results_for()

@@ -243,6 +243,12 @@ class PopupScalingTests(unittest.TestCase):
                 widget.tk.call("tk", "scaling", previous_scaling[0])
                 widget.destroy()
 
+    def test_footer_distinguishes_a_packaged_release_from_source_without_git(self):
+        for frozen in (True, False):
+            with self.subTest(frozen=frozen), patch.object(main, "IS_FROZEN", frozen), self.scaled_widget(1) as widget:
+                footer = widget.popup_bg_canvas.itemcget(widget.footer_label, "text")
+                self.assertEqual(footer, main.FOOTER_TEXT if frozen else f"{main.FOOTER_CREDITS} • Lähde: versio tuntematon")
+
     def populated_popup(self, widget):
         dates = [f"2026-11-{day:02d}" for day in range(3, 10)]
         weather = {
@@ -496,7 +502,7 @@ class TimerLifecycleTests(unittest.TestCase):
             patch.object(main.messagebox, "askyesno", side_effect=lambda *_args: (widget.destroy(), True)[1]),
             patch.object(widget, "_apply_app_update") as update,
         ):
-            widget._handle_update_check_result({"state": "available"}, True)
+            widget._handle_update_check_result({"state": "available", "local": "old", "remote": "new"}, True)
         update.assert_not_called()
 
     def test_closing_during_restart_confirmation_does_not_launch_a_new_app(self) -> None:
@@ -541,7 +547,7 @@ class TimerLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(startup_check)
         widget.check_for_app_update(manual=True)
         with patch.object(main.messagebox, "askyesno", return_value=False) as prompt:
-            widget._handle_update_check_result({"state": "available"}, True)
+            widget._handle_update_check_result({"state": "available", "local": "old", "remote": "new"}, True)
         prompt.assert_called_once()
         self.assertFalse(widget.update_check_in_progress)
         self.assertNotIn(startup_check, widget.tk.call("after", "info"))

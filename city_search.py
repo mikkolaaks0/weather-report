@@ -1,7 +1,7 @@
 """Non-blocking location suggestions for the existing Tk city field."""
 
 import tkinter as tk
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from time import monotonic
 from tkinter import font as tkfont
 from typing import Callable
@@ -97,6 +97,8 @@ class CitySearch(tk.Frame):
     def dismiss(self) -> None:
         self._cancel_debounce()
         self.generation += 1
+        if self.chosen_place is not None:
+            self.editing = False
         self.ready = False
         self.confirm_pending = False
         self.rows = []
@@ -126,9 +128,12 @@ class CitySearch(tk.Frame):
     def _changed(self, *_args) -> None:
         if self.closed or self._setting_text:
             return
-        self.editing = True
-        self.dismiss()
         self.chosen_place = None
+        self._open_suggestions()
+
+    def _open_suggestions(self) -> None:
+        self.dismiss()
+        self.editing = True
         self.query = self._text()
         if not 2 <= len(self.query) <= self.max_query_length:
             return
@@ -189,7 +194,7 @@ class CitySearch(tk.Frame):
         self.complete = True
         self.rows = rows[:self.LIMIT]
         if self.confirm_pending:
-            self.confirm()
+            self._submit_choice(self.query, self.rows[0] if self.rows else None)
         elif self.rows:
             self.message.pack_forget()
             self.listbox.configure(height=len(self.rows))
@@ -201,31 +206,33 @@ class CitySearch(tk.Frame):
 
     def confirm(self, _event=None) -> str:
         query = self._text()
-        if self.chosen_place is not None:
-            place = self.chosen_place
-        elif query == self.query and self.rows:
+        self._finish_editing()
+        if query == self.query and self.rows:
             selection = self.listbox.curselection()
             place = self.rows[selection[0] if selection else 0]
+        elif self.chosen_place is not None:
+            place = self.chosen_place
         elif 2 <= len(query) <= self.max_query_length and not (query == self.query and self.complete):
             if query != self.query:
                 self.dismiss()
                 self.query = query
             self.confirm_pending = True
-            self._finish_editing()
             self._show_message("Haetaan paikkakuntia...")
             self._request()
             return "break"
         else:
             place = None
+        self._submit_choice(query, place)
+        return "break"
+
+    def _submit_choice(self, query: str, place: dict | None) -> None:
         if place is not None:
             query = place["name"]
             self.set_text(query, place)
         else:
             self.dismiss()
             self.editing = False
-        self._finish_editing()
         self.submit(query, place)
-        return "break"
 
     def _finish_editing(self) -> None:
         self.entry.selection_clear()
@@ -239,13 +246,27 @@ class CitySearch(tk.Frame):
         self.reposition()
 
     @staticmethod
-    def _label(place: dict) -> str:
-        parts = []
-        for key in ("name", "admin1", "country"):
-            text = place.get(key, "")
-            if text and text not in parts:
-                parts.append(text)
-        return ", ".join(parts)
+    def _labels(places: list[dict]) -> tuple[str, ...]:
+        parts = [
+            list(dict.fromkeys(place[key] for key in ("name", "admin1", "country") if place.get(key)))
+            for place in places
+        ]
+        # Add local context immediately after the name, ahead of the shared
+        # region and country that may be ellipsized in the dropdown.
+        for field in ("admin3", "admin2", "coordinates"):
+            keys = [", ".join(row).casefold() for row in parts]
+            counts = Counter(keys)
+            if len(counts) == len(keys):
+                break
+            for place, row, key in zip(places, parts, keys):
+                if counts[key] > 1:
+                    detail = (
+                        f"{place['latitude']}°, {place['longitude']}°"
+                        if field == "coordinates" else place.get(field)
+                    )
+                    if detail and detail not in row:
+                        row.insert(1, detail)
+        return tuple(", ".join(row) for row in parts)
 
     def reposition(self) -> None:
         if self.closed or not (self.rows or self.message.winfo_manager()):
@@ -258,7 +279,7 @@ class CitySearch(tk.Frame):
         y = self.entry.winfo_rooty() - parent.winfo_rooty() + self.entry.winfo_height() + px(3)
         self.place(x=x, y=y, width=width)
         self.lift()
-        full_labels = tuple(self._label(place) for place in self.rows)
+        full_labels = self._labels(self.rows)
         label_key = (width, full_labels, self.row_font.actual(), self.tk.call("tk", "scaling"))
         if label_key != self._fitted_labels_key:
             self._fitted_labels = tuple(
@@ -286,8 +307,8 @@ class CitySearch(tk.Frame):
             selection = self.listbox.curselection()
             index = selection[0] if selection else 0
             self._select(max(0, min(len(self.rows) - 1, index + direction)))
-        elif not self.inflight and not self.debounce_job:
-            self._changed()
+        elif not self.ready and self.debounce_job is None:
+            self._open_suggestions()
         return "break"
 
     def _hover(self, event) -> None:

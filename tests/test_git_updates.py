@@ -19,6 +19,9 @@ class GitUpdateIntegrationTests(unittest.TestCase):
              "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
              "-c", f"core.hooksPath={directory / 'no-hooks'}", *map(str, args)],
             capture_output=True, text=True, check=True, timeout=30,
+            # Pass the mapping explicitly so empty Git config values survive
+            # temporary changes to os.environ on Windows.
+            env=os.environ.copy(),
             **main._hidden_subprocess_kwargs(),
         ).stdout.strip()
 
@@ -35,10 +38,7 @@ class GitUpdateIntegrationTests(unittest.TestCase):
         return remote, author, checkout
 
     def init_repository(self, path: Path) -> None:
-        subprocess.run(
-            ["git", "init", "-b", "main", str(path)],
-            capture_output=True, check=True, timeout=30, **main._hidden_subprocess_kwargs(),
-        )
+        self.git(path.parent, "init", "-b", "main", path)
 
     def test_source_version_identifies_the_checkout_even_with_local_edits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -225,6 +225,46 @@ class GitUpdateIntegrationTests(unittest.TestCase):
 
             self.assertEqual(self.git(checkout, "branch", "--show-current"), "feature")
             self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), original)
+
+    def test_confirmation_applies_only_the_versions_that_were_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _remote, author, checkout = self.remote_checkout(Path(directory))
+            first = self.git(checkout, "rev-parse", "HEAD")
+            self.git(author, "commit", "--allow-empty", "-m", "Second version")
+            self.git(author, "push", "origin", "main")
+            with (
+                patch.object(main, "PROJECT_DIR", checkout),
+                patch.object(main, "RUNTIME_FILE_SIGNATURE_AT_START", main._runtime_file_signature()),
+            ):
+                offer = main.check_github_update_status()
+                second = offer["remote"]
+                self.git(author, "commit", "--allow-empty", "-m", "Third version")
+                self.git(author, "push", "origin", "main")
+                with self.assertRaisesRegex(RuntimeError, "vaihtui"):
+                    main.apply_github_update((offer["local"], second))
+                self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), first)
+
+                offer = main.check_github_update_status()
+                self.git(checkout, "merge", "--ff-only", second)
+                with self.assertRaisesRegex(RuntimeError, "vaihtui"):
+                    main.apply_github_update((offer["local"], offer["remote"]))
+                self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), second)
+
+                offer = main.check_github_update_status()
+                main.apply_github_update((offer["local"], offer["remote"]))
+                self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.git(author, "rev-parse", "HEAD"))
+
+    def test_local_commits_ahead_of_origin_are_reported_as_ahead(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _remote, _author, checkout = self.remote_checkout(Path(directory))
+            self.git(checkout, "commit", "--allow-empty", "-m", "Local work")
+            with (
+                patch.object(main, "PROJECT_DIR", checkout),
+                patch.object(main, "RUNTIME_FILE_SIGNATURE_AT_START", main._runtime_file_signature()),
+            ):
+                status = main.check_github_update_status()
+            self.assertEqual(status["state"], "ahead")
+            self.assertIn(self.git(checkout, "rev-parse", "HEAD")[:7], status["message"])
 
     def test_update_check_uses_the_tracking_ref_when_a_local_branch_has_the_same_name(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
