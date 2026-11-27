@@ -18,15 +18,18 @@ from the system tray.
 - Background refreshes preserve the city being edited and the highlighted suggestion
 - Repeated location suggestions use a bounded, five-minute in-memory cache
 - Temperature, daily high/low, precipitation, humidity, wind, sunrise and sunset
-- Near-term precipitation probability based on the next 6 hours
+- Near-term precipitation probability based on the next 6 hours, displayed as a
+  dash when the hourly data is unavailable
 - Hourly rain probabilities follow Open-Meteo's preceding-hour timestamps,
   including partially overlapping hours at the edges of that window
 - Automatic weather refresh every 30 minutes
 - Failed requests retry after 1, 2, then 5 minutes until recovery; a successful
   refresh restores the 30-minute interval without repeating outage dialogs
-- When the service provides a retry time for HTTP 429 or 503, automatic
-  refresh waits up to 24 hours without keeping a worker busy
-- Failed refreshes are marked on the popup while keeping the last valid forecast
+- Weather requests and city suggestions respect each service's HTTP 429 or 503
+  retry time for up to 24 hours. A geocoding delay still allows forecasts for
+  known coordinates.
+- After a failed refresh, the popup, tray tooltip, and fallback window show when
+  the last successful forecast was received
 - Network failures during a city change retry the selected location, not the old city
 - Daily metrics and forecast days follow the location's date, including across midnight
 - Optional startup shortcut for Windows login, updated without blocking the popup
@@ -42,6 +45,9 @@ from the system tray.
 Python dependencies are listed in [requirements.txt](./requirements.txt).
 
 ## Install
+
+The Windows executable in release `v0.1.5` is unsigned. If Smart App Control
+blocks that version, use the [source installation](#run-from-source).
 
 Windows users can install Weather Report from the latest GitHub Release with
 PowerShell:
@@ -68,8 +74,9 @@ Useful flags are `-Startup`, `-NoDesktopShortcut`, `-NoStartMenuShortcut`, and
 drive-root paths before replacing an existing install. An existing target must
 be a regular directory, not a file, symbolic link, or junction; the uninstaller
 applies the same check. A nonempty target must contain the expected files of a
-packaged Weather Report installation. On updates, an existing startup shortcut
-is preserved and rewritten to the current executable path.
+packaged Weather Report installation. On updates, the installer maintains
+startup shortcuts belonging to that installation. Use `-Startup` to select
+the installation explicitly when another copy already starts at login.
 Both scripts resolve a relative `-InstallDir` from the current PowerShell location.
 Downloads have time limits, and the installer stops only the executable inside
 the installation being replaced. An app that exits during that stop is treated
@@ -151,7 +158,9 @@ previous location until another search is submitted.
 Coordinates resolved by a regular name search are also retained for retries if
 the following weather request fails; successful geocoding is not repeated.
 Opening the card after a failed request retries its target even when the last
-successful forecast is recent. A new submitted search resets the retry backoff.
+successful forecast is recent. A new submitted search resets the app's retry
+backoff. A service's HTTP 429 or 503 retry time still applies when the city
+changes. The app keeps the most recent selection for the next attempt.
 Opening it after midnight at the forecast location also requests a fresh forecast,
 even if the previous request completed less than 15 minutes ago. This uses the
 location's UTC offset from Open-Meteo, not the computer's date.
@@ -214,10 +223,10 @@ The app replaces startup and desktop shortcuts atomically: an interrupted write
 keeps the previous working link intact.
 Automatic startup-link repair only changes links recognized as belonging to the
 running installation. Opening an older copy or a separate source checkout does
-not redirect another installation's startup link. Unreadable or unrecognized
-links are left untouched; explicitly enabling startup from the tray still selects
-the running copy. Shortcut inspection and creation preserve Unicode paths and
-run in the background with a bounded timeout.
+not redirect another installation's startup link. The tray checkmark belongs to
+the running copy. To switch copies from the tray, disable startup in the old
+copy before enabling it in the new one. Shortcut inspection and creation
+preserve Unicode paths and run in the background with a bounded timeout.
 PowerShell helpers discover their own edition's modules instead of inheriting a
 potentially incompatible module path from the launching shell. This changes only
 the helper process environment, not the user's PowerShell configuration.

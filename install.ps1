@@ -20,9 +20,6 @@ $exeName = 'WeatherReport.exe'
 $startupDirectory = [Environment]::GetFolderPath('Startup')
 $startupShortcutPath = Join-Path $startupDirectory 'weather-report.lnk'
 $legacyStartupShortcutPath = Join-Path $startupDirectory "$appName.lnk"
-$startupWasEnabled =
-    (Test-Path -LiteralPath $startupShortcutPath) -or
-    (Test-Path -LiteralPath $legacyStartupShortcutPath)
 
 function Invoke-Download {
     param(
@@ -182,6 +179,31 @@ function Get-ShortcutSnapshot {
         }
         [pscustomobject]@{ Path = $path; Contents = $contents }
     }
+}
+
+function Get-StartupShortcutsToUpdate {
+    param([string]$Primary, [string]$Legacy, [string]$ExecutablePath, [switch]$Enable)
+
+    $owned = @(foreach ($path in @($Primary, $Legacy)) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            try {
+                $shell = New-Object -ComObject WScript.Shell
+                $shortcut = $shell.CreateShortcut($path)
+                if ($shortcut.TargetPath -eq $ExecutablePath -and -not $shortcut.Arguments) {
+                    $path
+                }
+            }
+            catch {
+                Write-Warning "Could not inspect startup shortcut: $path"
+            }
+        }
+    })
+    if (-not $Enable -and ($owned.Count -eq 0 -or
+        ((Test-Path -LiteralPath $Primary) -and $Primary -notin $owned))) {
+        return
+    }
+    $Primary
+    if ($Legacy -in $owned) { $Legacy }
 }
 
 function Restore-ShortcutSnapshot {
@@ -368,9 +390,6 @@ if (-not $NoDesktopShortcut) {
     $desktopShortcutPath = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) "$appName.lnk"
     $shortcutPaths += $desktopShortcutPath
 }
-if ($Startup -or $startupWasEnabled) {
-    $shortcutPaths += @($startupShortcutPath, $legacyStartupShortcutPath)
-}
 $shortcutSnapshot = @(Get-ShortcutSnapshot -Paths $shortcutPaths)
 
 Assert-SafeInstallDirectory -Path $InstallDir
@@ -415,13 +434,15 @@ if (-not $NoDesktopShortcut) {
         -Icon $iconPath
 }
 
-if ($Startup -or $startupWasEnabled) {
+$startupChanges = @(Get-StartupShortcutsToUpdate -Primary $startupShortcutPath -Legacy $legacyStartupShortcutPath -ExecutablePath $exePath -Enable:$Startup)
+if ($startupChanges.Count) {
+    $shortcutSnapshot += @(Get-ShortcutSnapshot -Paths $startupChanges)
     New-Shortcut `
         -Path $startupShortcutPath `
         -Target $exePath `
         -WorkingDirectory $appDir `
         -Icon $iconPath
-    if (Test-Path -LiteralPath $legacyStartupShortcutPath -PathType Leaf) {
+    if ($legacyStartupShortcutPath -in $startupChanges) {
         Remove-Item -LiteralPath $legacyStartupShortcutPath -Force
     }
 }

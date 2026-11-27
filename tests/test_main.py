@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from http.client import IncompleteRead, RemoteDisconnected
 from unittest.mock import Mock, patch
@@ -451,6 +452,7 @@ class ServicePayloadTests(unittest.TestCase):
             main.get_weather(60.2, 24.7, " KELVIN ")
 
         self.assertEqual(get_json.call_args.args[1]["temperature_unit"], "celsius")
+        self.assertNotIn("precipitation_probability_max", get_json.call_args.args[1]["daily"].split(","))
 
     def test_geocoding_validates_and_normalizes_coordinates(self) -> None:
         payload = {
@@ -851,13 +853,17 @@ class SettingsAndShortcutTests(unittest.TestCase):
     def test_startup_repair_does_not_undo_a_later_disable(self) -> None:
         widget = object.__new__(main.WeatherWidget)
         widget._start_background_worker = Mock()
-        with (
-            patch.object(main, "is_startup_enabled", side_effect=[True, False]),
-            patch.object(main, "set_startup_enabled") as set_enabled,
-        ):
-            widget._refresh_startup_shortcut_if_enabled()
-            worker = widget._start_background_worker.call_args.args[0]
-            worker()
+        widget._call_on_ui_thread = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            startup = Path(directory) / main.STARTUP_SHORTCUT_NAME
+            startup.touch()
+            with (
+                patch.object(main, "get_startup_shortcut_paths", return_value=[startup]),
+                patch.object(main, "set_startup_enabled") as set_enabled,
+            ):
+                widget._refresh_startup_shortcut_if_enabled()
+                startup.unlink()
+                widget._start_background_worker.call_args.args[0]()
         set_enabled.assert_not_called()
 
     def test_startup_paths_include_current_and_legacy_installer_names(self) -> None:
@@ -967,18 +973,20 @@ class TrayMenuTests(unittest.TestCase):
     def test_startup_change_runs_off_ui_thread_and_ignores_duplicate_clicks(self) -> None:
         widget = object.__new__(main.WeatherWidget)
         widget.startup_change_in_progress = False
+        widget._startup_enabled = False
         widget.status_var = Mock()
         widget.tray_icon = Mock()
         widget._start_background_worker = Mock()
         widget._call_on_ui_thread = Mock()
         with (
-            patch.object(main, "is_startup_enabled", return_value=False),
+            patch.object(main, "is_startup_enabled", return_value=False) as read_startup,
             patch.object(main, "set_startup_enabled") as set_enabled,
         ):
             widget._toggle_startup_from_tray()
             widget._toggle_startup_from_tray()
             self.assertTrue(widget.startup_change_in_progress)
             widget._start_background_worker.assert_called_once()
+            read_startup.assert_not_called()
             set_enabled.assert_not_called()
             widget._start_background_worker.call_args.args[0]()
             set_enabled.assert_called_once_with(True)
@@ -987,9 +995,27 @@ class TrayMenuTests(unittest.TestCase):
         self.assertFalse(widget.startup_change_in_progress)
         widget.tray_icon.update_menu.assert_called_once()
 
+    def test_disabling_from_a_stale_checked_menu_does_not_reclaim_a_replaced_link(self) -> None:
+        widget = object.__new__(main.WeatherWidget)
+        widget._startup_enabled = True
+        widget.startup_change_in_progress = False
+        widget.status_var = Mock()
+        widget.tray_icon = Mock()
+        widget._start_background_worker = lambda callback, **_kwargs: callback()
+        widget._call_on_ui_thread = lambda callback: callback()
+        with (
+            patch.object(main, "is_startup_enabled", return_value=False),
+            patch.object(main, "set_startup_enabled") as change,
+        ):
+            widget._toggle_startup_from_tray()
+        change.assert_not_called()
+        self.assertFalse(widget._startup_enabled)
+        widget.tray_icon.update_menu.assert_called_once()
+
     def test_failed_startup_change_releases_guard_and_reports_error(self) -> None:
         widget = object.__new__(main.WeatherWidget)
         widget.startup_change_in_progress = False
+        widget._startup_enabled = True
         widget.status_var = Mock()
         widget.tray_icon = Mock()
         widget._start_background_worker = lambda callback, **_kwargs: callback()
@@ -1075,6 +1101,17 @@ class TrayMenuTests(unittest.TestCase):
 
 
 class UpdateSafetyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # These tests mock Git commands. Give them their own checkout marker
+        # even when the suite runs from a downloaded source archive.
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        project = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        (project / ".git").mkdir()
+        resources.enter_context(patch.object(main, "PROJECT_DIR", project))
+        resources.enter_context(patch.object(main, "RUNTIME_FILE_SIGNATURE_AT_START", main._runtime_file_signature()))
+
     def test_git_commands_disable_hidden_credential_prompts(self) -> None:
         completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         with (
@@ -1387,6 +1424,7 @@ class WeatherResultTests(unittest.TestCase):
         ):
             with self.subTest(reason=type(reason).__name__):
                 widget = object.__new__(main.WeatherWidget)
+                widget._service_backoff = main.ServiceBackoff()
                 widget._call_on_ui_thread = lambda callback: callback()
                 widget._show_error = Mock()
                 with (
@@ -1399,6 +1437,9 @@ class WeatherResultTests(unittest.TestCase):
     @staticmethod
     def make_result_widget(entry: str = "Espoo"):
         widget = object.__new__(main.WeatherWidget)
+        widget._service_backoff = main.ServiceBackoff()
+        widget.last_weather_update = None
+        widget.refresh_target = ("Espoo", None)
         widget.unit_symbol = "C"
         widget.settings = {"city": "Espoo", "popup_theme": main.DEFAULT_POPUP_THEME}
         widget._settings_save_pending = False
@@ -1414,6 +1455,7 @@ class WeatherResultTests(unittest.TestCase):
         widget.popup_bg_canvas = Mock()
         widget.footer_label = 1
         widget.hero_updated_label = 2
+        widget._set_widget_condition = Mock()
         widget._apply_current_weather_summary = Mock()
         widget._apply_today_detail_metrics = Mock()
         widget._apply_forecast_cards = Mock()
@@ -1532,9 +1574,24 @@ class WeatherResultTests(unittest.TestCase):
         metrics = widget._apply_today_detail_metrics.call_args.kwargs
         self.assertEqual(metrics["high_low_text"], "ylin 20°C / alin 10°C")
         self.assertEqual(metrics["rain_mm"], "2.5 mm")
-        self.assertEqual(metrics["rain_probability"], "30%")
+        self.assertEqual(metrics["rain_probability"], "-")
         self.assertEqual((metrics["sunrise"], metrics["sunset"]), ("06:15", "20:15"))
         widget._apply_forecast_cards.assert_called_once_with(weather["daily"], start_index=2)
+
+    def test_six_hour_rain_ignores_daily_maximum_when_hourly_data_is_missing_or_invalid(self) -> None:
+        widget = self.make_result_widget()
+        weather = {
+            "current": {"weather_code": 3, "temperature_2m": 18, "time": "2026-11-27T22:00"},
+            "daily": {"time": ["2026-11-27"], "precipitation_probability_max": [90]},
+        }
+        for probabilities, expected in (([], "-"), ([None, 110], "-"), ([0, 0], "0%"), ([20, 72], "72%")):
+            with self.subTest(probabilities=probabilities):
+                weather["hourly"] = {
+                    "time": ["2026-11-27T23:00", "2026-11-28T00:00"],
+                    "precipitation_probability": probabilities,
+                }
+                widget._apply_weather({"name": "Espoo"}, weather, "Espoo")
+                self.assertEqual(widget._apply_today_detail_metrics.call_args.kwargs["rain_probability"], expected)
 
     def test_bad_forecast_does_not_replace_the_last_good_data_or_settings(self) -> None:
         widget = self.make_result_widget()
@@ -1621,15 +1678,20 @@ class WeatherResultTests(unittest.TestCase):
 
     def test_failed_refresh_marks_the_card_without_discarding_good_weather(self) -> None:
         widget = self.make_result_widget()
+        del widget._update_tray_icon
+        widget.tray_icon = Mock()
+        widget._tray_icon_key = "cloudy"
         weather = {"current": {"weather_code": 3, "temperature_2m": 18}, "daily": {"time": ["2026-09-03"]}}
-        widget._apply_weather({"name": "Espoo"}, weather, "Espoo")
+        widget._apply_weather({"name": "Espoo", "admin1": "A" * 120}, weather, "Espoo")
+        widget.last_weather_update = main.datetime(2026, 11, 27, 8, 30)
         with patch.object(main.messagebox, "showerror") as dialog:
             widget._show_error("Network error")
         self.assertIs(widget.latest_weather, weather)
         self.assertFalse(widget.fetch_in_progress)
-        updates = [call.kwargs.get("text", "") for call in widget.popup_bg_canvas.itemconfigure.call_args_list
-                   if call.args[0] == widget.hero_updated_label]
-        self.assertTrue(any("epäonnistui" in text for text in updates))
+        stale_text = "Päivitysvirhe · sää 27.11. 08:30"
+        widget.popup_bg_canvas.itemconfigure.assert_called_with(widget.hero_updated_label, text=stale_text)
+        self.assertTrue(widget.tray_icon.title.startswith(f"{stale_text} · 18°C Pilvistä · Espoo"))
+        self.assertTrue(widget.tray_icon.title.endswith("..."))
         dialog.assert_not_called()
         self.assertEqual(widget._schedule_refresh.call_count, 2)
         self.assertEqual(widget._run_pending_city_search.call_count, 1)
@@ -1682,6 +1744,7 @@ class WeatherResultTests(unittest.TestCase):
 
     def test_pending_search_cannot_overtake_a_newer_request(self) -> None:
         widget = object.__new__(main.WeatherWidget)
+        widget._service_backoff = main.ServiceBackoff()
         widget.fetch_in_progress = False
         widget.pending_city_search = "Turku"
         widget.pending_city_place = None
@@ -1701,6 +1764,7 @@ class WeatherResultTests(unittest.TestCase):
 
     def test_new_search_discards_older_pending_search(self) -> None:
         widget = object.__new__(main.WeatherWidget)
+        widget._service_backoff = main.ServiceBackoff()
         widget.fetch_in_progress = False
         widget.pending_city_search = "Turku"
         widget.pending_city_place = None
@@ -1748,7 +1812,8 @@ class WeatherResultTests(unittest.TestCase):
     def test_clock_moving_backwards_does_not_keep_old_weather_fresh(self) -> None:
         widget = object.__new__(main.WeatherWidget)
         widget.fetch_in_progress = False
-        widget._server_retry_not_before = 0.0
+        widget._service_backoff = main.ServiceBackoff()
+        widget.refresh_target = ("Espoo", None)
         widget.weather_failure_count = 0
         widget.latest_weather = {"current": {}}
         widget.refresh_weather = Mock()
@@ -1770,6 +1835,7 @@ class ThreadDispatchTests(unittest.TestCase):
             with self.subTest(action=action):
                 widget = WeatherResultTests.make_result_widget()
                 setattr(widget, guard, False)
+                widget._startup_enabled = False
                 widget.latest_weather = None
                 widget.tray_icon = None
                 widget.refresh_target = ("Espoo", None)
@@ -1834,7 +1900,6 @@ class PackagingManifestTests(unittest.TestCase):
         installer_script = (main.PROJECT_DIR / "installer.iss").read_text(encoding="utf-8")
 
         self.assertIn("Programs\\WeatherReport", install_script)
-        self.assertIn("if ($Startup -or $startupWasEnabled)", install_script)
         self.assertIn("-Path $startupShortcutPath", install_script)
         self.assertIn("$newInstallActivated = $true", install_script)
         self.assertIn("previous version could not be fully restored", install_script)

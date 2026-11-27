@@ -86,6 +86,7 @@ class IconRenderingTests(unittest.TestCase):
 class WeatherFailureFeedbackTests(unittest.TestCase):
     def test_service_http_error_is_reported_as_a_failed_service_request(self):
         widget = object.__new__(main.WeatherWidget)
+        widget._service_backoff = main.ServiceBackoff()
         widget._call_on_ui_thread = lambda callback: callback()
         widget._show_error = Mock()
         place = {"name": "Espoo", "latitude": 60.2, "longitude": 24.65}
@@ -100,7 +101,6 @@ class WeatherFailureFeedbackTests(unittest.TestCase):
                     notify_user=False,
                     retry_previous_location=False,
                     retry_place=place,
-                    retry_after_ms=0,
                 )
 
 
@@ -259,10 +259,11 @@ class PopupScalingTests(unittest.TestCase):
             "daily": {
                 "time": dates, "weather_code": [3] * 7,
                 "temperature_2m_min": [8] * 7, "temperature_2m_max": [18] * 7,
-                "precipitation_probability_max": [60] * 7, "precipitation_sum": [1.2] * 7,
+                "precipitation_sum": [1.2] * 7,
                 "sunrise": [day + "T08:00" for day in dates],
                 "sunset": [day + "T16:00" for day in dates],
             },
+            "hourly": {"time": [dates[0] + "T13:00"], "precipitation_probability": [60]},
         }
         widget._apply_weather({"name": "Espoo", "latitude": 60.2, "longitude": 24.65}, weather, "Espoo")
         widget.clock_var.set("ti 03.11.2026 12:34:56")
@@ -286,6 +287,10 @@ class PopupScalingTests(unittest.TestCase):
                 forecast_top = min(bounds(card["day"])[1] for card in widget.forecast_cards)
                 self.assertLess(bounds(widget.hero_temp_label)[3], forecast_top)
                 self.assertLess(bounds(widget.today_wind_value_label)[3], forecast_top)
+                widget._show_error("Offline")
+                stale_bounds = bounds(widget.hero_updated_label)
+                self.assertLess(stale_bounds[2], bounds(widget.location_entry_window)[0])
+                self.assertLess(stale_bounds[3], bounds(widget.hero_city_label)[1])
                 self.assertLess(
                     max(bounds(card["temp"])[3] for card in widget.forecast_cards),
                     bounds(widget.footer_label)[1],
@@ -313,6 +318,10 @@ class PopupScalingTests(unittest.TestCase):
                 self.assertEqual(widget.sunrise_sun_icon_photo.width(), widget._px(main.SUN_EVENT_ICON_SIZE))
                 hero_photo = widget._weather_icon_photo("cloudy", main.HERO_ICON_WIDTH, main.HERO_ICON_HEIGHT)
                 self.assertEqual((hero_photo.width(), hero_photo.height()), (widget._px(87), widget._px(84)))
+                widget._layout_popup_content(widget._px(380), height)
+                stale_bounds = bounds(widget.hero_updated_label)
+                self.assertGreaterEqual(stale_bounds[1], bounds(widget.location_entry_window)[3])
+                self.assertLessEqual(stale_bounds[3], bounds(widget.hero_city_label)[1])
 
     def test_scaled_suggestions_fit_the_popup_and_keep_full_location_selection(self):
         for scale in (1.0, 1.5, 2.0):
@@ -353,7 +362,7 @@ class PopupScalingTests(unittest.TestCase):
                 canvas = widget.popup_bg_canvas
                 weather = {
                     "current": {
-                        "temperature_2m": -100, "weather_code": 3,
+                        "temperature_2m": -100, "weather_code": 3, "time": "2026-11-15T12:00",
                         "relative_humidity_2m": 100, "wind_speed_10m": 32.3,
                         "wind_direction_10m": 22.5,
                     },
@@ -361,9 +370,9 @@ class PopupScalingTests(unittest.TestCase):
                     "daily": {
                         "time": ["2026-11-15"], "temperature_2m_min": [-120],
                         "temperature_2m_max": [-80], "precipitation_sum": [30],
-                        "precipitation_probability_max": [100],
                         "sunrise": ["2026-11-15T08:00"], "sunset": ["2026-11-15T16:00"],
                     },
+                    "hourly": {"time": ["2026-11-15T13:00"], "precipitation_probability": [100]},
                 }
                 widget._apply_weather({"name": "Yakutsk"}, weather, "Yakutsk")
                 self.assertLess(widget.hero_temp_font.actual("size"), 54)
@@ -483,6 +492,71 @@ class TimerLifecycleTests(unittest.TestCase):
             clock.return_value = 280.0
             widget._ensure_fresh_weather()
             refresh.assert_called_once_with()
+
+    def test_forecast_rate_limit_keeps_only_the_latest_city_until_the_deadline(self) -> None:
+        widget = self.widget
+        espoo = {"name": "Espoo", "latitude": 60.2, "longitude": 24.65}
+        oulu = {"name": "Oulu", "latitude": 65.01, "longitude": 25.47}
+        tampere = {"name": "Tampere", "latitude": 61.50, "longitude": 23.76}
+        headers = Message()
+        headers["Retry-After"] = "180"
+        error = HTTPError(main.FORECAST_URL, 429, "Too many requests", headers, None)
+        weather = {"current": {"weather_code": 3, "temperature_2m": 8}, "daily": {"time": ["2026-11-28"]}}
+        with (
+            patch.object(main.time, "monotonic", return_value=100.0) as clock,
+            patch.object(main, "get_weather", side_effect=[error, weather]) as forecast,
+            patch.object(widget, "after", wraps=widget.after) as after,
+            patch.object(main.messagebox, "showerror") as dialog,
+        ):
+            widget.refresh_weather("Espoo", espoo)
+            widget.refresh_weather("Oulu", oulu)
+            widget._start_background_worker.call_args.args[0]()
+            self.assertEqual(widget.refresh_target, ("Oulu", oulu))
+            self.assertEqual(after.call_args.args[0], 180_000)
+
+            clock.return_value = 270.0
+            widget.refresh_weather("Tampere", tampere)
+            widget.refresh_weather()
+            self.assertEqual(after.call_args.args[0], 10_000)
+            widget._start_background_worker.assert_called_once()
+            forecast.assert_called_once_with(espoo["latitude"], espoo["longitude"], "celsius")
+
+            clock.return_value = 280.0
+            widget._cancel_job("refresh_job")
+            widget._run_scheduled_refresh()
+            widget._start_background_worker.call_args.args[0]()
+            self.assertEqual(forecast.call_count, 2)
+            forecast.assert_called_with(tampere["latitude"], tampere["longitude"], "celsius")
+            self.assertEqual(widget.latest_place, tampere)
+            dialog.assert_not_called()
+
+    def test_suggestions_share_the_geocoder_wait_but_selected_coordinates_can_refresh(self) -> None:
+        widget = self.widget
+        place = {"name": "Espoo", "latitude": 60.2, "longitude": 24.65}
+        weather = {"current": {"weather_code": 3, "temperature_2m": 8}, "daily": {"time": ["2026-11-28"]}}
+        headers = Message()
+        headers["Retry-After"] = "120"
+        error = HTTPError(main.GEOCODING_URL, 503, "Unavailable", headers, None)
+        with (
+            patch.object(main.time, "monotonic", return_value=100.0) as clock,
+            patch.object(main, "search_cities", side_effect=[error, [place]]) as geocoder,
+            patch.object(main, "get_weather", return_value=weather) as forecast,
+            patch.object(widget, "after", wraps=widget.after) as after,
+        ):
+            with self.assertRaises(HTTPError):
+                widget.city_search.search("Esp")
+            widget.refresh_weather("Helsinki")
+            self.assertEqual(after.call_args.args[0], 120_000)
+            widget._start_background_worker.assert_not_called()
+            widget.refresh_weather("Espoo", place)
+            widget._start_background_worker.call_args.args[0]()
+            forecast.assert_called_once_with(60.2, 24.65, "celsius")
+
+            with self.assertRaises(main.WeatherServiceError):
+                widget.city_search.search("Es")
+            geocoder.assert_called_once_with("Esp")
+            clock.return_value = 220.0
+            self.assertEqual(widget.city_search.search("Espoo"), [place])
 
     def test_opening_card_after_location_midnight_refreshes_recent_weather(self) -> None:
         widget = self.widget
@@ -944,14 +1018,21 @@ class PopupSmokeTests(unittest.TestCase):
                     x1, y1, x2, y2 = canvas.bbox(item)
                     self.assertEqual((x2 - x1, y2 - y1), tuple(widget._px(size) for size in expected_size))
 
+                widget.last_weather_update = main.datetime(2026, 11, 27, 8, 30)
                 with patch.object(main.messagebox, "showerror") as dialog:
                     widget._show_error("Network error")
-                self.assertEqual(canvas.itemcget(widget.hero_updated_label, "text"), "Päivitys epäonnistui")
+                stale_text = "Päivitysvirhe · sää 27.11. 08:30"
+                self.assertEqual(canvas.itemcget(widget.hero_updated_label, "text"), stale_text)
+                self.assertEqual(widget.widget_condition_label.cget("text"), f"Pilvistä · {stale_text}")
                 self.assertEqual(canvas.itemcget(widget.hero_temp_label, "text"), "18\N{DEGREE SIGN}C")
                 self.assertIs(widget.latest_weather, weather)
                 dialog.assert_not_called()
+                widget._ensure_fresh_weather()
+                self.assertTrue(widget.fetch_in_progress)
+                self.assertEqual(canvas.itemcget(widget.hero_updated_label, "text"), stale_text)
                 widget._apply_weather({"name": "Espoo", "admin1": "Uusimaa"}, weather, "Espoo")
                 self.assertTrue(canvas.itemcget(widget.hero_updated_label, "text").startswith("Päivitetty "))
+                self.assertEqual(widget.widget_condition_label.cget("text"), "Pilvistä")
                 self.assertFalse(widget.winfo_viewable())
                 self.assertFalse(widget.popup.winfo_viewable())
 

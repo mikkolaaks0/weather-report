@@ -381,7 +381,9 @@ try {
                 $downloadDir = Normalize-PathForSafety $downloadDir
                 $null = [System.IO.Directory]::CreateDirectory($downloadDir)
                 $NoStartMenuShortcut = $NoDesktopShortcut = $true
-                $Startup = $startupWasEnabled = $NoLaunch = $false
+                $Startup = $NoLaunch = $false
+                $startupShortcutPath = Join-Path $testDir 'test-startup.lnk'
+                $legacyStartupShortcutPath = Join-Path $testDir 'test-legacy.lnk'
                 $newInstallActivated = $backupCreated = $false
                 $extractDir = $null
                 $exeName = 'WeatherReport.exe'
@@ -443,6 +445,38 @@ try {
                 }
             }
         }
+    }
+
+    & {
+        . (Get-ScriptFunctions 'install.ps1')
+        $caseDir = Join-Path $testDir 'startup ownership'
+        $null = [IO.Directory]::CreateDirectory($caseDir)
+        $primary = Join-Path $caseDir 'weather-report.lnk'
+        $legacy = Join-Path $caseDir 'Weather Report.lnk'
+        $owner = Join-Path $caseDir 'WeatherReport.exe'
+        $other = Join-Path $caseDir 'Other.exe'
+        foreach ($path in @($owner, $other)) { [IO.File]::WriteAllText($path, 'fixture') }
+        $params = @{ Primary = $primary; Legacy = $legacy; ExecutablePath = $owner }
+
+        Assert-True (@(Get-StartupShortcutsToUpdate @params).Count -eq 0) 'Installation unexpectedly enabled startup'
+        New-Shortcut -Path $primary -Target $other -WorkingDirectory $caseDir
+        New-Shortcut -Path $legacy -Target $owner -WorkingDirectory $caseDir
+        Assert-True (@(Get-StartupShortcutsToUpdate @params).Count -eq 0) 'A legacy shortcut allowed takeover of a foreign primary link'
+        $changes = @(Get-StartupShortcutsToUpdate @params -Enable)
+        Assert-True ($changes.Count -eq 2 -and $changes[0] -eq $primary -and $changes[1] -eq $legacy) 'Explicit startup selection failed to migrate an owned legacy link'
+        Remove-Item -LiteralPath $primary
+        Assert-True (@(Get-StartupShortcutsToUpdate @params).Count -eq 2) 'An owned legacy shortcut was not migrated'
+        New-Shortcut -Path $primary -Target $owner -WorkingDirectory $caseDir
+        New-Shortcut -Path $legacy -Target $other -WorkingDirectory $caseDir
+        $changes = @(Get-StartupShortcutsToUpdate @params)
+        Assert-True ($changes.Count -eq 1 -and $changes[0] -eq $primary) 'Updating an owned shortcut would remove a foreign legacy shortcut'
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($primary)
+        $link.Arguments = '--custom'
+        $link.Save()
+        Assert-True (@(Get-StartupShortcutsToUpdate @params).Count -eq 0) 'Installer claimed a customized shortcut'
+        [IO.File]::WriteAllText($primary, 'invalid link')
+        Assert-True (@(Get-StartupShortcutsToUpdate @params 3>$null).Count -eq 0) 'Installer claimed an unreadable shortcut'
     }
 
     & {

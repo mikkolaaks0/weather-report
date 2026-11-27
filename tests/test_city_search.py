@@ -97,6 +97,7 @@ class LocationSearchTests(unittest.TestCase):
 
     def test_selected_location_reaches_worker_without_name_lookup(self):
         widget = object.__new__(main.WeatherWidget)
+        widget._service_backoff = main.ServiceBackoff()
         widget._call_on_ui_thread = lambda callback: callback()
         widget._handle_weather_result = Mock()
         weather = {"current": {"weather_code": 3, "temperature_2m": 18}, "daily": {"time": ["2026-09-03"]}}

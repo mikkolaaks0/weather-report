@@ -45,7 +45,7 @@ class StartupOwnershipTests(unittest.TestCase):
             paths = [Path(directory) / name for name in ("weather-report.lnk", "Weather Report.lnk")]
             for path in paths:
                 path.touch()
-            for ownership in ((False,), (True, False), (True, True)):
+            for ownership in ((False, False), (True, False), (False, True), (True, True)):
                 with (
                     self.subTest(ownership=ownership),
                     patch.object(main, "get_startup_shortcut_paths", return_value=paths),
@@ -53,11 +53,75 @@ class StartupOwnershipTests(unittest.TestCase):
                     patch.object(main, "_shortcut_belongs_to_current_installation", side_effect=ownership),
                     patch.object(main, "set_startup_enabled") as enable,
                 ):
-                    main.repair_startup_shortcut()
+                    self.assertEqual(main.repair_startup_shortcut(), any(ownership))
                 if all(ownership):
                     enable.assert_called_once_with(True)
                 else:
                     enable.assert_not_called()
+
+    def test_manual_changes_preserve_other_installations_and_custom_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary, legacy = (Path(directory) / name for name in ("weather-report.lnk", "Weather Report.lnk"))
+            target = Path(directory) / "WeatherReport.exe"
+            for primary_owner, legacy_owner in (("other", "own"), ("own", "custom"), ("other", "custom")):
+                contents = {
+                    "own": {"Target": str(target), "Arguments": ""},
+                    "other": {"Target": "another.exe", "Arguments": ""},
+                    "custom": {"Target": str(target), "Arguments": "/custom"},
+                }
+                shortcuts = {primary: contents[primary_owner], legacy: contents[legacy_owner]}
+                primary.write_bytes(b"primary")
+                legacy.write_bytes(b"legacy")
+                with (
+                    self.subTest(primary=primary_owner, legacy=legacy_owner),
+                    patch.object(main, "IS_FROZEN", True),
+                    patch.object(main, "APP_EXECUTABLE_PATH", target),
+                    patch.object(main, "get_startup_shortcut_paths", return_value=[primary, legacy]),
+                    patch.object(main, "_read_windows_shortcut", side_effect=shortcuts.__getitem__),
+                    patch.object(main, "create_windows_shortcut") as create,
+                ):
+                    self.assertEqual(main.is_startup_enabled(), "own" in (primary_owner, legacy_owner))
+                    with self.assertRaises(OSError):
+                        main.set_startup_enabled(True)
+                    create.assert_not_called()
+                    main.set_startup_enabled(False)
+                    self.assertEqual(primary.exists(), primary_owner != "own")
+                    self.assertEqual(legacy.exists(), legacy_owner != "own")
+
+    def test_unreadable_legacy_link_is_left_intact_before_any_manual_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary, legacy = (Path(directory) / name for name in ("weather-report.lnk", "Weather Report.lnk"))
+            primary.touch()
+            legacy.touch()
+            for enabled in (False, True):
+                with (
+                    self.subTest(enabled=enabled),
+                    patch.object(main, "get_startup_shortcut_paths", return_value=[primary, legacy]),
+                    patch.object(main, "_read_windows_shortcut", side_effect=[{}, OSError("unreadable")]),
+                    patch.object(main, "_shortcut_belongs_to_current_installation", return_value=True),
+                    patch.object(main, "create_windows_shortcut") as create,
+                    self.assertRaises(OSError),
+                ):
+                    main.set_startup_enabled(enabled)
+                create.assert_not_called()
+                self.assertTrue(primary.exists())
+                self.assertTrue(legacy.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows shortcut integration")
+    def test_own_startup_link_can_still_be_enabled_and_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary = Path(directory) / main.STARTUP_SHORTCUT_NAME
+            target = str(main.APP_EXECUTABLE_PATH)
+            with (
+                patch.object(main, "IS_FROZEN", True),
+                patch.object(main, "get_startup_shortcut_paths", return_value=[primary]),
+                patch.object(main, "_resolve_shortcut_target", return_value=(target, "", directory, target)),
+            ):
+                main.set_startup_enabled(True)
+                self.assertTrue(main.is_startup_enabled())
+                main.set_startup_enabled(False)
+                self.assertFalse(primary.exists())
+                self.assertFalse(main.is_startup_enabled())
 
     def test_disabled_or_unreadable_links_are_never_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:

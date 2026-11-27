@@ -23,7 +23,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tkinter import messagebox
 from tkinter import font as tkfont
-from typing import Callable
+from typing import Callable, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
@@ -861,7 +861,6 @@ def get_weather(latitude: float, longitude: float, temperature_unit: str = "cels
                     "weather_code",
                     "temperature_2m_max",
                     "temperature_2m_min",
-                    "precipitation_probability_max",
                     "precipitation_sum",
                     "sunrise",
                     "sunset",
@@ -901,11 +900,14 @@ def _server_retry_delay(error: HTTPError) -> float:
     return min(max(0.0, seconds), MAX_SERVER_RETRY_DELAY_SECONDS)
 
 
+_Response = TypeVar("_Response")
+
+
 def _request_with_retry(
-    operation: Callable[[], dict],
+    operation: Callable[[], _Response],
     attempts: int = 2,
     retry_delay_seconds: float = 1.0,
-) -> dict:
+) -> _Response:
     attempts = max(1, attempts)
     delay = max(0.0, retry_delay_seconds)
     for attempt in range(attempts):
@@ -922,6 +924,33 @@ def _request_with_retry(
             if _is_certificate_error(error) or attempt == attempts - 1:
                 raise
         time.sleep(delay)
+
+
+class ServiceBackoff:
+    """Share each service's Retry-After across weather and suggestion workers."""
+
+    def __init__(self) -> None:
+        self._deadlines: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def remaining_ms(self, service: str) -> int:
+        with self._lock:
+            return max(0, math.ceil((self._deadlines.get(service, 0.0) - time.monotonic()) * 1000))
+
+    def request(self, service: str, operation: Callable[[], _Response], *, attempts: int = 2) -> _Response:
+        def attempt() -> _Response:
+            if self.remaining_ms(service):
+                raise WeatherServiceError("Palvelu pyysi odottamaan ennen seuraavaa hakua.")
+            try:
+                return operation()
+            except HTTPError as error:
+                delay = _server_retry_delay(error)
+                if delay:
+                    with self._lock:
+                        self._deadlines[service] = max(self._deadlines.get(service, 0.0), time.monotonic() + delay)
+                raise
+
+        return _request_with_retry(attempt, attempts=attempts)
 
 
 def _as_dict(value: object) -> dict:
@@ -1208,10 +1237,10 @@ def get_startup_shortcut_paths() -> list[Path]:
 
 
 def is_startup_enabled() -> bool:
-    try:
-        return any(path.is_file() for path in get_startup_shortcut_paths())
-    except OSError:
-        return False
+    return any(
+        _shortcut_belongs_to_current_installation(_read_windows_shortcut(path))
+        for path in get_startup_shortcut_paths() if path.is_file()
+    )
 
 
 def _hidden_subprocess_kwargs() -> dict:
@@ -1429,17 +1458,15 @@ def _shortcut_belongs_to_current_installation(shortcut: dict) -> bool:
     }
 
 
-def repair_startup_shortcut() -> None:
+def repair_startup_shortcut() -> bool:
     with STARTUP_SHORTCUT_LOCK:
         paths = [path for path in get_startup_shortcut_paths() if path.is_file()]
         if not paths:
-            return
-        shortcuts = []
-        for path in paths:
-            shortcut = _read_windows_shortcut(path)
-            if not _shortcut_belongs_to_current_installation(shortcut):
-                return
-            shortcuts.append(shortcut)
+            return False
+        shortcuts = [_read_windows_shortcut(path) for path in paths]
+        ownership = [_shortcut_belongs_to_current_installation(shortcut) for shortcut in shortcuts]
+        if not all(ownership):
+            return any(ownership)
         if paths == [get_startup_shortcut_path()]:
             target, arguments, directory, icon = _resolve_shortcut_target()
             shortcut = shortcuts[0]
@@ -1448,25 +1475,30 @@ def repair_startup_shortcut() -> None:
                 all(ntpath.normcase(shortcut[key]) == ntpath.normcase(value) for key, value in expected.items())
                 and ntpath.normcase(shortcut["IconLocation"]) in {ntpath.normcase(icon), ntpath.normcase(icon + ",0")}
             ):
-                return
+                return True
         set_startup_enabled(True)
+        return True
 
 
 def set_startup_enabled(enabled: bool) -> None:
     with STARTUP_SHORTCUT_LOCK:
-        shortcut_path = get_startup_shortcut_path()
-        shortcut_paths = get_startup_shortcut_paths()
-
-        if not enabled:
-            for candidate in shortcut_paths:
-                if candidate.exists():
-                    candidate.unlink()
-            return
-
-        create_windows_shortcut(shortcut_path)
-        for candidate in shortcut_paths:
-            if candidate != shortcut_path and candidate.exists():
-                candidate.unlink()
+        shortcut_path, *legacy_paths = get_startup_shortcut_paths()
+        owned = []
+        for path in (shortcut_path, *legacy_paths):
+            if path.is_file():
+                if _shortcut_belongs_to_current_installation(_read_windows_shortcut(path)):
+                    owned.append(path)
+                elif enabled:
+                    raise OSError(
+                        "Käynnistyslinkki kuuluu toiselle asennukselle tai sitä on mukautettu. "
+                        "Poista automaattikäynnistys ensin toisesta asennuksesta "
+                        f"tai siirrä mukautettu linkki pois Käynnistys-kansiosta: {path.name}"
+                    )
+        if enabled:
+            create_windows_shortcut(shortcut_path)
+        for path in owned:
+            if not enabled or path != shortcut_path:
+                path.unlink()
 
 
 def create_desktop_shortcut() -> Path:
@@ -1696,13 +1728,14 @@ class WeatherWidget(tk.Tk):
         self.city_label_font = tkfont.Font(self, font=(TEXT_FONT, 18, "bold"))
         self.stats_font = tkfont.Font(self, font=(TEXT_FONT, 11))
         self.startup_change_in_progress = False
+        self._startup_enabled = False
         self.desktop_shortcut_in_progress = False
         self._settings_save_pending = False
         self.popup_theme_id = self._resolve_popup_theme_id(self.settings.get("popup_theme"))
         self.fetch_in_progress = False
         self.weather_failure_count = 0
         self.weather_error_notified = False
-        self._server_retry_not_before = 0.0
+        self._service_backoff = ServiceBackoff()
         self.pending_city_search: str | None = None
         self.pending_city_place: dict | None = None
         self.update_check_in_progress = False
@@ -1850,7 +1883,7 @@ class WeatherWidget(tk.Tk):
             pystray.MenuItem(
                 "Käynnistä tietokoneen käynnistyessä",
                 lambda _icon, _item: self._call_on_ui_thread(self._toggle_startup_from_tray),
-                checked=lambda _item: is_startup_enabled(),
+                checked=lambda _item: self._startup_enabled,
             ),
             pystray.MenuItem(
                 "Luo pikakuvake työpöydälle",
@@ -1942,32 +1975,42 @@ class WeatherWidget(tk.Tk):
     def _toggle_startup_from_tray(self) -> None:
         if self.startup_change_in_progress:
             return
-        desired_state = not is_startup_enabled()
+        desired_state = not self._startup_enabled
         self.startup_change_in_progress = True
         self.status_var.set("Päivitetään käynnistysasetusta...")
 
         def worker() -> None:
-            error_text = None
-            try:
-                set_startup_enabled(desired_state)
-            except Exception as error:  # noqa: BLE001
-                error_text = str(error)
-            self._call_on_ui_thread(lambda: self._finish_startup_change(error_text))
+            with STARTUP_SHORTCUT_LOCK:
+                enabled = None
+                error_text = None
+                try:
+                    enabled = is_startup_enabled()
+                    if enabled != desired_state:
+                        set_startup_enabled(desired_state)
+                        enabled = desired_state
+                except Exception as error:  # noqa: BLE001
+                    error_text = str(error)
+                self._call_on_ui_thread(lambda: self._finish_startup_change(error_text, enabled))
 
         self._start_background_worker(worker, on_error=self._finish_startup_change)
 
-    def _finish_startup_change(self, error_text: str | None) -> None:
-        self.startup_change_in_progress = False
+    def _update_startup_menu(self, enabled: bool | None) -> None:
+        if enabled is not None:
+            self._startup_enabled = enabled
         if self.tray_icon:
             try:
                 self.tray_icon.update_menu()
             except Exception:  # noqa: BLE001
                 self.report_callback_exception(*sys.exc_info())
+
+    def _finish_startup_change(self, error_text: str | None, enabled: bool | None = None) -> None:
+        self.startup_change_in_progress = False
+        self._update_startup_menu(enabled)
         if error_text:
             message = f"Käynnistysasetuksen päivitys epäonnistui: {error_text}"
             self.status_var.set(message)
             messagebox.showerror(APP_NAME, message)
-        elif is_startup_enabled():
+        elif enabled:
             self.status_var.set("Automaattinen käynnistys päällä. Toteutus on kevyt Startup-pikakuvake.")
         else:
             self.status_var.set("Automaattinen käynnistys poistettu käytöstä.")
@@ -2015,8 +2058,6 @@ class WeatherWidget(tk.Tk):
 
     def _refresh_startup_shortcut_if_enabled(self) -> None:
         self._cancel_job("startup_job")
-        if not is_startup_enabled():
-            return
 
         def report_error(error: str) -> None:
             self.status_var.set(f"Startup-pikakuvakkeen korjaus epäonnistui: {error}")
@@ -2024,8 +2065,8 @@ class WeatherWidget(tk.Tk):
         def worker() -> None:
             try:
                 with STARTUP_SHORTCUT_LOCK:
-                    if is_startup_enabled():
-                        repair_startup_shortcut()
+                    enabled = repair_startup_shortcut()
+                    self._call_on_ui_thread(lambda: self._update_startup_menu(enabled))
             except Exception as error:  # noqa: BLE001
                 LOGGER.exception("Automatic startup shortcut repair failed")
                 self._call_on_ui_thread(lambda error=str(error): report_error(error))
@@ -2544,9 +2585,13 @@ class WeatherWidget(tk.Tk):
         )
         self.refresh_button = self._create_icon_button(self.popup_bg_canvas, "⟳", self.refresh_weather)
         self.close_button = self._create_icon_button(self.popup_bg_canvas, "✕", self._hide_popup)
+
+        def search_suggestions(query: str) -> list[dict]:
+            return self._service_backoff.request(GEOCODING_URL, lambda: search_cities(query), attempts=1)
+
         self.city_search = CitySearch(
             self.popup_bg_canvas, self.location_entry, self.detail_city_var, self.search_button,
-            search=search_cities, submit=self.refresh_weather,
+            search=search_suggestions, submit=self.refresh_weather,
             dispatch=self._call_on_ui_thread, start_worker=self._start_background_worker,
             font=(TEXT_FONT, 10), background=POPUP_INPUT_BG,
             max_query_length=MAX_CITY_QUERY_LENGTH, scale=self.ui_scale,
@@ -2619,8 +2664,6 @@ class WeatherWidget(tk.Tk):
 
         self.popup_bg_canvas.coords(self.clock_label, pad + left_nudge, px(12))
         self.popup_bg_canvas.itemconfigure(self.clock_label, text=self.clock_var.get())
-        self.popup_bg_canvas.coords(self.hero_updated_label, pad + left_nudge, px(32))
-
         control_y = px(12)
         right = width - pad
         for item, control, gap in (
@@ -2639,6 +2682,11 @@ class WeatherWidget(tk.Tk):
         label_width = (label_bbox[2] - label_bbox[0]) if label_bbox else px(56)
         self.popup_bg_canvas.coords(self.theme_dot_item, right - label_width - px(8), control_y + px(2))
 
+        # On narrow screens a dated status line extends under the search controls.
+        updated_y = px(32)
+        if width < px(584):
+            updated_y = control_y + max(px(POPUP_CONTROL_HEIGHT), self.location_entry_shell.winfo_reqheight())
+        self.popup_bg_canvas.coords(self.hero_updated_label, pad + left_nudge, updated_y)
         self.popup_bg_canvas.coords(self.hero_city_label, pad + left_nudge, px(57))
         self.popup_bg_canvas.coords(self.hero_icon_label, pad + px(8) + left_nudge, px(157))
         self.popup_bg_canvas.coords(self.hero_temp_label, pad + px(116) + left_nudge, px(95))
@@ -2948,7 +2996,7 @@ class WeatherWidget(tk.Tk):
         return "break"
 
     def _ensure_fresh_weather(self) -> None:
-        if self.fetch_in_progress or time.monotonic() < self._server_retry_not_before:
+        if self.fetch_in_progress or self._refresh_wait_ms(self.refresh_target[1]):
             return
 
         if self.latest_weather is None or self.last_weather_update is None or self.weather_failure_count:
@@ -3015,6 +3063,12 @@ class WeatherWidget(tk.Tk):
     def _cycle_popup_theme(self, _event: tk.Event | None = None) -> None:
         self._set_popup_theme(self._next_popup_theme_id())
 
+    def _refresh_wait_ms(self, place: dict | None) -> int:
+        forecast_wait = self._service_backoff.remaining_ms(FORECAST_URL)
+        if place is not None:
+            return forecast_wait
+        return max(forecast_wait, self._service_backoff.remaining_ms(GEOCODING_URL))
+
     def refresh_weather(self, city_override: str | None = None, selected_place: dict | None = None) -> None:
         if city_override is None:
             city_override, selected_place = self.refresh_target
@@ -3047,12 +3101,24 @@ class WeatherWidget(tk.Tk):
                 self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text="Kaupunkihaku odottaa...")
             return
 
-        self.fetch_in_progress = True
         if explicit_search:
             self.pending_city_search = None
             self.pending_city_place = None
+        wait_ms = self._refresh_wait_ms(selected_place)
+        if wait_ms:
+            if explicit_search:
+                self.popup_bg_canvas.itemconfigure(
+                    self.hero_updated_label, text=f"Uusi haku {math.ceil(wait_ms / 60_000)} min kuluttua",
+                )
+            self._schedule_refresh(wait_ms)
+            return
+
+        self.fetch_in_progress = True
         self.status_var.set(f"Haetaan säätä: {city}")
-        self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text="Haetaan säätä...")
+        # Opening the popup starts a retry. Keep the age of the displayed forecast
+        # visible until that retry actually replaces it.
+        if not self.weather_failure_count or self.last_weather_update is None:
+            self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text="Haetaan säätä...")
         temperature_unit = self.settings.get("temperature_unit", "celsius")
         self._start_background_worker(
             lambda: self._fetch_worker(city, temperature_unit, selected_place),
@@ -3062,17 +3128,12 @@ class WeatherWidget(tk.Tk):
     def _fetch_worker(self, city: str, temperature_unit: str, place_hint: dict | None) -> None:
         place = place_hint
         city_not_found = False
-        retry_after_ms = 0
         try:
-            place = place_hint or _request_with_retry(lambda: geocode_city(city))
+            place = place_hint or self._service_backoff.request(GEOCODING_URL, lambda: geocode_city(city))
             latitude, longitude = _coordinates_from_place(place)
 
-            weather = _request_with_retry(
-                lambda: get_weather(
-                    latitude,
-                    longitude,
-                    temperature_unit,
-                )
+            weather = self._service_backoff.request(
+                FORECAST_URL, lambda: get_weather(latitude, longitude, temperature_unit),
             )
             validate_weather_payload(weather)
 
@@ -3088,7 +3149,6 @@ class WeatherWidget(tk.Tk):
             city_not_found = True
         except HTTPError as error:
             message = f"Pyyntö sääpalveluun epäonnistui (HTTP {error.code})."
-            retry_after_ms = math.ceil(_server_retry_delay(error) * 1000)
         except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
             if _is_certificate_error(error):
                 message = (
@@ -3107,7 +3167,7 @@ class WeatherWidget(tk.Tk):
         self._call_on_ui_thread(
             lambda: self._show_error(
                 message, notify_user=city_not_found, retry_previous_location=city_not_found,
-                retry_place=place, retry_after_ms=retry_after_ms,
+                retry_place=place,
             )
         )
 
@@ -3126,7 +3186,7 @@ class WeatherWidget(tk.Tk):
 
     def _show_error(
         self, text: str, notify_user: bool = False, retry_previous_location: bool = False,
-        retry_place: dict | None = None, retry_after_ms: int = 0,
+        retry_place: dict | None = None,
     ) -> None:
         self.fetch_in_progress = False
         if self.pending_city_search:
@@ -3143,19 +3203,22 @@ class WeatherWidget(tk.Tk):
         retry_delay = WEATHER_RETRY_DELAYS_MS[retry_index]
         if retry_previous_location and self.latest_weather:
             retry_delay = REFRESH_INTERVAL_MS
-        self._server_retry_not_before = time.monotonic() + retry_after_ms / 1000
-        retry_delay = max(retry_delay, retry_after_ms)
+        retry_delay = max(retry_delay, self._refresh_wait_ms(self.refresh_target[1]))
         self.status_var.set(f"Päivitys epäonnistui: {text} Uusi yritys {math.ceil(retry_delay / 60_000)} min kuluttua.")
-        self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text="Päivitys epäonnistui")
-        # Keep the last known condition while marking its tooltip as stale.
-        if self.latest_weather:
+        if self.latest_weather and self.last_weather_update is not None:
+            updated_text = f"Päivitysvirhe · sää {self.last_weather_update:%d.%m. %H:%M}"
             current = _as_dict(self.latest_weather.get("current"))
             style = resolve_weather_style(current.get("weather_code"), _is_daytime(current.get("is_day")))
             city_text = format_city(self.latest_place) if isinstance(self.latest_place, dict) else self.city_var.get()
             current_temp = format_temperature(current.get("temperature_2m"), self.unit_symbol)
-            self._update_tray_icon(style.icon_key, f"{city_text}: {current_temp} (päivitys epäonnistui)")
+            self._set_widget_condition(f"{style.label} · {updated_text}")
+            # Windows truncates long titles, so keep the timestamp ahead of the place name.
+            self._update_tray_icon(style.icon_key, f"{updated_text} · {current_temp} {style.label} · {city_text}")
         else:
+            updated_text = "Päivitys epäonnistui"
+            self._set_widget_condition(updated_text)
             self._update_tray_icon("unknown", f"{APP_NAME}: päivitys epäonnistui")
+        self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text=updated_text)
         # A modal dialog can close the app or complete a newer request. Schedule
         # first so its nested event loop cannot leave us overwriting a newer timer.
         self._schedule_refresh(retry_delay)
@@ -3184,6 +3247,12 @@ class WeatherWidget(tk.Tk):
         self.refresh_job = None
         self.refresh_weather()
 
+    def _set_widget_condition(self, text: str) -> None:
+        self.widget_condition_label.config(text=text)
+        if self.tray_icon is None:
+            self._cancel_job("position_job")
+            self.position_job = self.after_idle(self._position_widget)
+
     def _apply_current_weather_summary(
         self,
         style: WeatherStyle,
@@ -3201,10 +3270,7 @@ class WeatherWidget(tk.Tk):
         )
         self.widget_temp_label.config(text=current_temp)
         self.widget_city_label.config(text=city_text)
-        self.widget_condition_label.config(text=style.label)
-        if self.tray_icon is None:
-            self._cancel_job("position_job")
-            self.position_job = self.after_idle(self._position_widget)
+        self._set_widget_condition(style.label)
 
         self._configure_canvas_weather_icon(
             self.hero_icon_label,
@@ -3298,18 +3364,13 @@ class WeatherWidget(tk.Tk):
 
         t_min = _as_list(daily.get("temperature_2m_min"))
         t_max = _as_list(daily.get("temperature_2m_max"))
-        daily_rain_prob = _as_list(daily.get("precipitation_probability_max"))
         rain_sum = _as_list(daily.get("precipitation_sum"))
 
         rain_mm_unit = _clean_text(daily_units.get("precipitation_sum")) or "mm"
         today_high = format_temperature(_sequence_item(t_max, today_index), self.unit_symbol)
         today_low = format_temperature(_sequence_item(t_min, today_index), self.unit_symbol)
         humidity_pct = format_metric(current.get("relative_humidity_2m"), "%", minimum=0, maximum=100)
-        next_hours_rain_prob = max_precipitation_probability_next_hours(weather_data)
-        if next_hours_rain_prob is not None:
-            today_rain_prob = f"{next_hours_rain_prob}%"
-        else:
-            today_rain_prob = format_metric(_sequence_item(daily_rain_prob, today_index), "%", minimum=0, maximum=100)
+        today_rain_prob = format_metric(max_precipitation_probability_next_hours(weather_data), "%")
         today_rain_mm = format_metric(_sequence_item(rain_sum, today_index), f" {rain_mm_unit}", decimals=1, minimum=0)
         wind_speed_ms = format_metric(current.get("wind_speed_10m"), " m/s", decimals=1, minimum=0)
         wind_direction = format_wind_direction(current.get("wind_direction_10m"))
@@ -3367,7 +3428,6 @@ class WeatherWidget(tk.Tk):
         self.fetch_in_progress = False
         self.weather_failure_count = 0
         self.weather_error_notified = False
-        self._server_retry_not_before = 0.0
         self._schedule_refresh()
         self._run_pending_city_search()
 
