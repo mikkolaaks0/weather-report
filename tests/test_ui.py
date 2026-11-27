@@ -1,3 +1,4 @@
+import gc
 import os
 import queue
 import threading
@@ -106,6 +107,12 @@ class WeatherFailureFeedbackTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows tray lifecycle")
 class TrayStartupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Earlier tests destroy their Tk windows on this thread, but mocks and
+        # callbacks can keep cycles alive. Collect them before starting a worker,
+        # since finalizing Tcl objects on that worker can block it.
+        gc.collect()
+
     def make_widget(self):
         widget = object.__new__(main.WeatherWidget)
         widget._is_destroying = False

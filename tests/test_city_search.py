@@ -1,3 +1,4 @@
+import gc
 import os
 import tempfile
 import tkinter as tk
@@ -184,6 +185,12 @@ class AutocompleteTests(unittest.TestCase):
 
     def tearDown(self):
         self.root.destroy()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        # Release unreachable Tk callbacks on the thread that created them,
+        # before the HTTP tests start their server threads.
+        gc.collect()
 
     def finish_request(self):
         self.workers.pop(0)()
