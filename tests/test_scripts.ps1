@@ -165,6 +165,17 @@ try {
             [System.IO.File]::WriteAllText((Join-Path $runtimeDir '_tkinter.pyd'), 'legacy runtime')
             Assert-SafeInstallDirectory $directoryPath
 
+            $innoLog = Join-Path $directoryPath 'unins001.dat'
+            $innoExe = Join-Path $directoryPath 'unins001.exe'
+            [System.IO.File]::WriteAllText($innoLog, 'uninstaller log')
+            Assert-SafeInstallDirectory $directoryPath
+            [System.IO.File]::WriteAllText($innoExe, 'uninstaller')
+            $errorMessage = ''
+            try { Assert-SafeInstallDirectory $directoryPath } catch { $errorMessage = $_.Exception.Message }
+            Assert-True ($errorMessage -like '*contains an Inno Setup installation*') "$scriptName accepted an Inno Setup installation"
+            Assert-True ([System.IO.File]::ReadAllText($innoLog) -eq 'uninstaller log') 'Safety check changed the uninstaller log'
+            Assert-True ([System.IO.File]::ReadAllText($innoExe) -eq 'uninstaller') 'Safety check changed the uninstaller'
+
             & {
                 $inspection = @{ Path = $null }
                 function Get-Item {

@@ -34,7 +34,8 @@ class TextFittingTests(unittest.TestCase):
 class LocationSearchTests(unittest.TestCase):
     def test_same_name_region_and_country_are_shown_only_once_on_weather_card(self):
         for result, expected in (
-            ({"name": "Berliini", "admin1": "Berliini", "country": "Saksa"}, "Berliini, Saksa"),
+            ({"name": "Berliini", "admin1": "Berliini", "admin3": "Berlin, Stadt", "country": "Saksa"}, "Berliini, Saksa"),
+            ({"name": "Espoo", "admin1": "Uusimaa", "admin3": "Espoo", "country": "Suomi"}, "Espoo, Uusimaa"),
             ({"name": "Luxemburg", "country": "Luxemburg"}, "Luxemburg"),
         ):
             with self.subTest(place=result):

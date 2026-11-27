@@ -78,6 +78,8 @@ packaged Weather Report installation. On updates, the installer maintains
 startup shortcuts belonging to that installation. Use `-Startup` to select
 the installation explicitly when another copy already starts at login.
 Both scripts resolve a relative `-InstallDir` from the current PowerShell location.
+Use the Windows installer to update an existing Inno Setup installation, or
+remove it through Windows Settings before switching to the portable package.
 Downloads have time limits, and the installer stops only the executable inside
 the installation being replaced. An app that exits during that stop is treated
 as already stopped; real termination failures still abort the operation.
@@ -126,6 +128,8 @@ falls back to the regular name search. Selected coordinates are remembered acros
 refreshes and restarts, so same-named cities do not silently change location.
 When two suggestions have the same name and region, their labels add a municipality,
 district, or coordinates to help you choose the right one.
+For Finnish places, the selected municipality is also shown on the forecast
+when it differs from the place name.
 Up to 32 successful suggestion queries are cached in memory for five minutes
 from their response, reducing repeated requests while editing. Empty or failed
 lookups are not cached, and the cache is not written to disk. Moving the dropdown
@@ -165,7 +169,8 @@ Opening it after midnight at the forecast location also requests a fresh forecas
 even if the previous request completed less than 15 minutes ago. This uses the
 location's UTC offset from Open-Meteo, not the computer's date.
 Unknown names return refresh to the previous location and its normal interval
-when a previous forecast exists. Impossible optional values (such as humidity
+when a previous forecast exists. The displayed forecast keeps its own update
+status. Impossible optional values (such as humidity
 above 100%, negative wind speed, or wind directions outside 0–360 degrees)
 display as missing without hiding valid weather data. Missing sun events during
 polar day or night appear as dashes. Actual events at midnight keep their time.
@@ -459,9 +464,10 @@ of silently swallowing the manual request. An early weather request likewise rep
 startup weather request; each completed request schedules the next refresh.
 The updater clears inherited repository-local Git context and reads Git output
 as UTF-8, keeping commands scoped to this checkout and supporting international
-filenames on Windows. The version check can compare with GitHub while local
-changes are present. Installing an update requires a clean checkout, including
-untracked files even when Git's status configuration normally hides them.
+filenames on Windows. It also recognizes the usual Git for Windows installation
+folders when the launcher has an older PATH. The version check can compare with
+GitHub while local changes are present. Installing an update requires a clean
+checkout, including untracked files even when Git's status normally hides them.
 The check explicitly refreshes the `origin/main` tracking reference even when
 the checkout uses a custom fetch mapping or has a local branch with the same
 name. The confirmation dialog identifies the offered commit. Before applying it,

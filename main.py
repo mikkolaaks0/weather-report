@@ -1181,7 +1181,10 @@ def max_precipitation_probability_next_hours(
 def format_city(place: object) -> str:
     place_data = _as_dict(place)
     city = _clean_text(place_data.get("name")) or "-"
-    for key in ("admin1", "country"):
+    country = _clean_text(place_data.get("country"))
+    # Finnish villages can share their name and region but belong to different municipalities.
+    keys = ("admin3", "admin1", "country") if country.casefold() in {"suomi", "finland"} else ("admin1", "country")
+    for key in keys:
         region = _clean_text(place_data.get(key))
         if region and region.casefold() != city.casefold():
             return f"{city}, {region}"
@@ -1507,10 +1510,28 @@ def create_desktop_shortcut() -> Path:
     return shortcut_path
 
 
+def _find_git_executable() -> str | None:
+    executable = shutil.which("git")
+    if executable or os.name != "nt":
+        return executable
+
+    # Explorer can still be using its old PATH after Git for Windows is installed.
+    for variable, relative_path in (
+        ("ProgramW6432", "Git/cmd/git.exe"),
+        ("ProgramFiles", "Git/cmd/git.exe"),
+        ("LOCALAPPDATA", "Programs/Git/cmd/git.exe"),
+    ):
+        location = Path(os.environ.get(variable, ""))
+        candidate = location / relative_path
+        if location.is_absolute() and candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _run_git_command(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    git_path = shutil.which("git")
+    git_path = _find_git_executable()
     if not git_path:
-        raise FileNotFoundError("Git-komentoa ei löytynyt PATHista.")
+        raise FileNotFoundError("Gitiä ei löytynyt. Asenna Git for Windows tai lisää Git PATHiin.")
 
     # A launcher or Git hook can carry another repository's local context.
     environment = {
@@ -1706,6 +1727,7 @@ def restart_application() -> subprocess.Popen:
 
 class WeatherWidget(tk.Tk):
     _tray_icon_key: str | None = None
+    _weather_stale = False
 
     def __init__(self, *, source_version: SourceVersion | None = None) -> None:
         register_app_fonts()
@@ -2999,7 +3021,7 @@ class WeatherWidget(tk.Tk):
         if self.fetch_in_progress or self._refresh_wait_ms(self.refresh_target[1]):
             return
 
-        if self.latest_weather is None or self.last_weather_update is None or self.weather_failure_count:
+        if self.latest_weather is None or self.last_weather_update is None or self._weather_stale or self.weather_failure_count:
             self.refresh_weather()
             return
 
@@ -3069,6 +3091,10 @@ class WeatherWidget(tk.Tk):
             return forecast_wait
         return max(forecast_wait, self._service_backoff.remaining_ms(GEOCODING_URL))
 
+    def _set_weather_search_status(self, text: str) -> None:
+        if not self._weather_stale:
+            self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text=text)
+
     def refresh_weather(self, city_override: str | None = None, selected_place: dict | None = None) -> None:
         if city_override is None:
             city_override, selected_place = self.refresh_target
@@ -3098,7 +3124,7 @@ class WeatherWidget(tk.Tk):
                 self.pending_city_search = city
                 self.pending_city_place = selected_place
                 self.status_var.set(f"Kaupunkihaku odottaa: {city}")
-                self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text="Kaupunkihaku odottaa...")
+                self._set_weather_search_status("Kaupunkihaku odottaa...")
             return
 
         if explicit_search:
@@ -3107,18 +3133,13 @@ class WeatherWidget(tk.Tk):
         wait_ms = self._refresh_wait_ms(selected_place)
         if wait_ms:
             if explicit_search:
-                self.popup_bg_canvas.itemconfigure(
-                    self.hero_updated_label, text=f"Uusi haku {math.ceil(wait_ms / 60_000)} min kuluttua",
-                )
+                self._set_weather_search_status(f"Uusi haku {math.ceil(wait_ms / 60_000)} min kuluttua")
             self._schedule_refresh(wait_ms)
             return
 
         self.fetch_in_progress = True
         self.status_var.set(f"Haetaan säätä: {city}")
-        # Opening the popup starts a retry. Keep the age of the displayed forecast
-        # visible until that retry actually replaces it.
-        if not self.weather_failure_count or self.last_weather_update is None:
-            self.popup_bg_canvas.itemconfigure(self.hero_updated_label, text="Haetaan säätä...")
+        self._set_weather_search_status("Haetaan säätä...")
         temperature_unit = self.settings.get("temperature_unit", "celsius")
         self._start_background_worker(
             lambda: self._fetch_worker(city, temperature_unit, selected_place),
@@ -3194,6 +3215,16 @@ class WeatherWidget(tk.Tk):
             return
         if retry_previous_location:
             self.refresh_target = (self.city_var.get(), self.latest_place)
+            if self.latest_weather and self.last_weather_update is not None:
+                # Location lookup failed. The displayed forecast still belongs
+                # to the previous city and its last update status still applies.
+                self._set_weather_search_status(f"Päivitetty {self.last_weather_update:%H:%M}")
+                self.status_var.set(text)
+                self._schedule_refresh(max(REFRESH_INTERVAL_MS, self._refresh_wait_ms(self.latest_place)))
+                if not self.weather_error_notified:
+                    self.weather_error_notified = True
+                    messagebox.showerror(APP_NAME, text)
+                return
         else:
             resolved_place = _saved_place(retry_place)
             if resolved_place is not None:
@@ -3201,11 +3232,10 @@ class WeatherWidget(tk.Tk):
         self.weather_failure_count += 1
         retry_index = min(self.weather_failure_count, len(WEATHER_RETRY_DELAYS_MS)) - 1
         retry_delay = WEATHER_RETRY_DELAYS_MS[retry_index]
-        if retry_previous_location and self.latest_weather:
-            retry_delay = REFRESH_INTERVAL_MS
         retry_delay = max(retry_delay, self._refresh_wait_ms(self.refresh_target[1]))
         self.status_var.set(f"Päivitys epäonnistui: {text} Uusi yritys {math.ceil(retry_delay / 60_000)} min kuluttua.")
         if self.latest_weather and self.last_weather_update is not None:
+            self._weather_stale = True
             updated_text = f"Päivitysvirhe · sää {self.last_weather_update:%d.%m. %H:%M}"
             current = _as_dict(self.latest_weather.get("current"))
             style = resolve_weather_style(current.get("weather_code"), _is_daytime(current.get("is_day")))
@@ -3389,6 +3419,7 @@ class WeatherWidget(tk.Tk):
         self.latest_place = place_data
         self.latest_weather = weather_data
         self.last_weather_update = refreshed_at
+        self._weather_stale = False
         self.city_var.set(normalized_city)
         city_changed = self.settings.get("city") != normalized_city
         if city_changed:

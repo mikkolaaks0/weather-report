@@ -94,6 +94,14 @@ function Assert-SafeInstallDirectory {
         if (-not $existing.PSIsContainer -or ($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
             throw "Install path must be a regular directory, not a file or link: $fullPath"
         }
+        # Inno Setup uses the same default directory as the portable installer.
+        # Keep its registered uninstaller and installation log together.
+        foreach ($log in Get-ChildItem -LiteralPath $fullPath -Filter 'unins*.dat' -File -Force) {
+            if ($log.BaseName -match '^unins[0-9]+$' -and
+                (Test-Path -LiteralPath (Join-Path $fullPath "$($log.BaseName).exe") -PathType Leaf)) {
+                throw "This folder contains an Inno Setup installation: $fullPath. Update it with WeatherReport-Setup.exe, or choose a different -InstallDir for the portable package."
+            }
+        }
         if (Get-ChildItem -LiteralPath $fullPath -Force -ErrorAction Stop | Select-Object -First 1) {
             # Even the oldest portable packages contain the executable and Tk runtime.
             foreach ($name in @('WeatherReport.exe', '_internal', '_internal\_tkinter.pyd')) {

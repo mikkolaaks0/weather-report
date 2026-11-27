@@ -456,6 +456,54 @@ class TimerLifecycleTests(unittest.TestCase):
             self.assertEqual(after.call_args.args[0], 60_000)
             dialog.assert_called_once()
 
+    def test_unknown_city_keeps_the_last_forecast_update_status(self) -> None:
+        widget = self.widget
+        place = {"name": "Espoo", "latitude": 60.2, "longitude": 24.65}
+        weather = {"current": {"weather_code": 3, "temperature_2m": 18}, "daily": {"time": ["2026-09-11"]}}
+        canvas = widget.popup_bg_canvas
+        widget._apply_weather(place, weather, "Espoo")
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                if stale:
+                    widget._show_error("Verkkovirhe")
+                previous_update_text = canvas.itemcget(widget.hero_updated_label, "text")
+                previous_condition = widget.widget_condition_label.cget("text")
+                widget.refresh_weather("Espooo")
+                with (
+                    patch.object(main, "geocode_city", side_effect=main.CityNotFoundError("Ei löytynyt")),
+                    patch.object(main.messagebox, "showerror") as dialog,
+                    patch.object(widget, "_update_tray_icon") as update_tray,
+                    patch.object(widget, "_schedule_refresh") as schedule,
+                ):
+                    widget._fetch_worker("Espooo", "celsius", None)
+                dialog.assert_called_once_with(main.APP_NAME, "Ei löytynyt")
+                update_tray.assert_not_called()
+                schedule.assert_called_once_with(main.REFRESH_INTERVAL_MS)
+                self.assertEqual(widget.refresh_target, ("Espoo", place))
+                self.assertEqual(canvas.itemcget(widget.hero_updated_label, "text"), previous_update_text)
+                self.assertEqual(widget.widget_condition_label.cget("text"), previous_condition)
+                self.assertEqual(widget.weather_failure_count, 0)
+                with patch.object(widget, "refresh_weather") as refresh:
+                    widget._ensure_fresh_weather()
+                    self.assertEqual(refresh.call_count, int(stale))
+
+    def test_weather_labels_keep_distinct_finnish_municipalities(self) -> None:
+        widget = self.widget
+        widget._layout_popup_content(widget._px(584), widget._px(329))
+        weather = {"current": {"weather_code": 3, "temperature_2m": 18}, "daily": {"time": ["2026-09-11"]}}
+        for municipality, latitude in (("Lapua", 63.0), ("Lappajärvi", 62.79017)):
+            with self.subTest(municipality=municipality), patch.object(widget, "_update_tray_icon") as update_tray:
+                place = {
+                    "name": "Kirkonkylä", "country": "Suomi", "admin1": "Etelä-Pohjanmaa",
+                    "admin3": municipality, "latitude": latitude, "longitude": 23.6,
+                }
+                widget._apply_weather(place, weather, "Kirkonkylä")
+                label = f"Kirkonkylä, {municipality}"
+                self.assertEqual(widget.popup_bg_canvas.itemcget(widget.hero_city_label, "text"), label)
+                self.assertEqual(widget.widget_city_label.cget("text"), label)
+                self.assertTrue(update_tray.call_args.args[1].startswith(label))
+                self.assertEqual(widget.settings["place"], place)
+
     def test_opening_card_retries_failed_target_even_when_old_weather_is_recent(self) -> None:
         widget = self.widget
         widget.latest_weather = {"current": {}}

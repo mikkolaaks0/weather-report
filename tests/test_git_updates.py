@@ -10,6 +10,31 @@ from unittest.mock import patch
 import main
 
 
+class GitExecutableTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Git for Windows paths")
+    def test_standard_windows_installations_are_available_without_git_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine = root / "Program Files" / "Git" / "cmd" / "git.exe"
+            per_user = root / "Local AppData" / "Programs" / "Git" / "cmd" / "git.exe"
+            for candidate in (machine, per_user):
+                candidate.parent.mkdir(parents=True)
+                candidate.touch()
+            with (
+                patch.dict(os.environ, {
+                    "ProgramW6432": str(machine.parents[2]),
+                    "ProgramFiles": str(root / "Program Files (x86)"),
+                    "LOCALAPPDATA": str(per_user.parents[3]),
+                }),
+                patch.object(main.shutil, "which", return_value=None),
+            ):
+                self.assertEqual(main._find_git_executable(), str(machine))
+                machine.unlink()
+                self.assertEqual(main._find_git_executable(), str(per_user))
+                per_user.unlink()
+                self.assertIsNone(main._find_git_executable())
+
+
 @unittest.skipUnless(shutil.which("git"), "Git is required")
 class GitUpdateIntegrationTests(unittest.TestCase):
     @staticmethod
